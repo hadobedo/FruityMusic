@@ -123,8 +123,9 @@ static int try_connect(void) {
     setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, &send_timeout, sizeof send_timeout);
     g_fd = s;
     uint32_t v = 0;
-    if (msg(SPK_HELLO, 0, NULL) || recv(s, &v, 4, MSG_WAITALL) != 4) { L("spk: no reply from the service"); drop(); return -1; }
-    if (v != SPK_VERSION && (v < 5 || v > SPK_VERSION || g_may_upgrade)) {   // stop it, a new one is injected below
+    if (msg(SPK_HELLO, SPK_VERSION, NULL) || recv(s, &v, 4, MSG_WAITALL) != 4) { L("spk: no reply from the service"); drop(); return -1; }
+    if (!g_may_upgrade && (v < 5 || v > SPK_VERSION)) { drop(); return -1; }
+    if (v != SPK_VERSION && g_may_upgrade) {   // stop it, a new one is injected below
         L("spk: service version %u, want %d: replacing it", v, SPK_VERSION);
         msg(SPK_QUIT, 0, NULL); drop(); usleep(300000);
         return -1;
@@ -358,7 +359,7 @@ static void *thread(void *arg) {
 int spk_prepare(void (*log)(const char *fmt, ...)) {
     L = log;
     int game = inj_find("eboot.bin") > 0;   // the game running: ShellUI must not pause, keep whatever service is there
-    g_may_inject = 1; g_may_upgrade = !game;
+    g_may_inject = !game; g_may_upgrade = !game;
     int r = ensure();
     g_may_inject = 0; g_may_upgrade = 0;
     if (r) L("spk: no speaker service: on-foot audio is off this session");

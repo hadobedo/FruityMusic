@@ -38,7 +38,8 @@ LIBS    := -lSceNet -lSceSsl -lSceHttp -lkernel_sys -lpthread -lkernel
 all: $(OUT)
 
 HOST_CC ?= cc
-check: build/radio_audio_test
+check: build/radio_audio_test build/speaker_test
+	./build/speaker_test
 	./build/radio_audio_test
 
 build/radio_audio_test: tests/radio_audio.c src/radio/pcm_history.h src/spk/copy_clock.h
@@ -48,7 +49,7 @@ build/radio_audio_test: tests/radio_audio.c src/radio/pcm_history.h src/spk/copy
 $(OUT): $(SRCS) $(HDRS) $(SPK_ELF) Makefile
 	$(CC) $(CFLAGS) -DSPK_ELF='"$(SPK_ELF)"' -o $@ $(SRCS) $(WRAP) $(LIBS)
 
-$(SPK_ELF): src/spk/service.c src/spk/proto.h Makefile
+$(SPK_ELF): src/spk/service.c src/spk/proto.h src/spk/mix.h Makefile
 	mkdir -p build
 	$(CC) $(CFLAGS) -o $@ src/spk/service.c -lSceAudioOut -lSceUserService
 
@@ -59,3 +60,7 @@ release: $(OUT)
 
 clean:
 	rm -rf $(OUT) release build
+
+build/speaker_test: tests/speaker.c src/spk/mix.h src/spk/proto.h
+	mkdir -p build
+	$(HOST_CC) -std=c11 -O2 -Wall -Wextra -Werror -o $@ $<
