@@ -182,7 +182,7 @@ app = App(name='FruityMusic', slug='fruityfish', glyph='NOTIFICATION_HEADPHONES'
           changes='Works with FruitBasket 0.2.3 (needs it for the station icons)',
           requires=[('FruityMusic radio', 'github.com/hadobedo/FruityMusic')],   # (+ FruitBasket 0.2.0: the build adds it)
           depends=['fruityfish_radio'],   # the radio payload (repo/fruitymusic.json: ../FruityMusic). Slugs kept from 0.1: installs update in place
-          description='Your music on the radio: Jellyfin, Plex, files on the console or a USB drive')
+          description="The music player Rockstar should've made... Radio control, on foot, DualSense, Jellyfin, Plex")   # (stores keep 95 characters)
 
 @app.variant
 def light(on):
