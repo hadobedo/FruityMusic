@@ -6,28 +6,31 @@
 
 [![Ko-fi](https://img.shields.io/badge/Ko--fi-support%20me-FF5E5B?logo=ko-fi&logoColor=white)](https://ko-fi.com/nicksworks)
 
-**Your music on the GTA VI radio** (jailbroken PS5), from Jellyfin, Plex, or files on the console or a USB drive.
-It's its own station on the radio wheel, with your album art, plus a phone app for
-[FruitBasket](https://github.com/hadobedo/FruitBasket).
+**The music player Rockstar should've made...** An app for [FruitBasket](https://github.com/hadobedo/FruitBasket), for GTA VI (jailbroken PS5).
 
-- Plays in vehicles and on foot, on the TV, the DualSense speaker or both
-- Changes the game's own stations from the phone too
-- Separate TV and DualSense volume
+- **Control the radio from the in-game phone** (along with a [home screen widget](#home-screen-widget)!)
+- **Plays the radio on your TV, the DualSense speaker, or both!**
+- **Connect your Jellyfin and/or Plex servers, and add local music over FTP/USB!** (more remote sources soon)
+- Radio on foot without the Headphones item (with a toggle to turn the headphone muffle on or off)
+- Controller delay for Bluetooth compensation etc.
+- Separate volume control & output settings for on foot and in vehicles
+- FruityMusic gets its own station on the radio wheel for your custom music (shows your album art & metadata)
 
+<a name="home-screen-widget"></a>
 <p align="center">
-  <img src="docs/readme/tabs.jpg" alt="The phone app: a game station playing, Up Next and Settings" width="100%">
+  <img src="docs/readme/tabs.jpg" alt="The phone app playing a game station, the widget on the home screen, Up Next and Settings" width="70%">
 </p>
 
 ## How to use
 
 1. Install the latest [FruitBasket](https://github.com/hadobedo/FruitBasket/releases/latest).
-2. Install FruityMusic from Get Apps in FruitBasket.
+2. Install FruityMusic from Get Apps in FruitBasket. Or send `install-fruitymusic.elf` from [Releases](../../releases/latest)
+   to port 9021 if you'd rather keep your PS5 offline.
 3. In the phone app, go to Library > Music sources > Sign in & manage. For local files, put MP3, FLAC, WAV or Ogg in
    `/data/fruitymusic/music/` or a `music/` folder on a USB drive.
 4. Tune the radio to FruityMusic, or press Play on the phone. With the radio wheel open, R2 / L2 skip and L3 shuffles.
 
-The radio joins about a minute after the game starts. No FruitBasket store access? Send `install-fruitymusic.elf`
-from [Releases](../../releases/latest) to port 9021 once.
+The radio joins about a minute after the game starts.
 
 ## Build
 
