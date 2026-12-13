@@ -2,7 +2,8 @@
 // buttons and the icon.
 // Copyright (C) 2026 hadobedo. GPL-3.0-or-later (see LICENSE).
 //
-// phoned supplies the song-line cave. On stop we clear its station and restore our jump if still installed.
+// phoned supplies the song-line cave and (FruitBasket 0.2.9) writes our jump to it. On stop we clear its station and
+// restore what the site had if our jump is still there.
 // Addresses are runtime VAs (image at 0x400000) of PPSA38500 v01.002.001. Every "(game fact: ...)" below
 // was checked in the game code; NOTES.md lists the function and instructions for each.
 #include <math.h>
@@ -309,6 +310,25 @@ static uint8_t g_site_orig[8], g_site_jump[8];
 static pid_t g_blank_pid;
 static uint64_t g_blank_var;
 
+static int g_site_via __attribute__((unused));   // 1: phoned wrote our jump (fb_hook_write), 0: we did (an older phoned)
+// Our jump at TRACK_FN in place of before: 1 written by phoned, 0 by us (a phoned before 0.2.9), -1 not written (said)
+static int site_write(const uint8_t site[8], const uint8_t before[8], const char *what) {
+    uint8_t cur[8];
+#ifdef PH_CAP_HOOKW   // (FruitBasket 0.2.9's fbcode.h)
+    int status = fb_hook_write(BLANK_TAG, TRACK_FN, site, before, 8);
+    if (status == PH_CODE_OK) return 1;
+    if (status == PH_CODE_BUSY) { L("song line: site changed (or another mod's): not blanked"); return -1; }
+    if (status != PH_CODE_OLDHOST) { L("song line: site write %s: %s: not blanked", what, fb_code_err(status)); return -1; }
+    L("song line: phoned is older than FruitBasket 0.2.9 (no fb_hook_write): writing the site %s ourselves", what);
+#else
+    (void)what;
+    static int said; if (!said++) L("song line: built against FruitBasket before 0.2.9: writing the site ourselves");
+#endif
+    if (code_rw(TRACK_FN, cur, 8, 0) || memcmp(cur, before, 8)) { L("song line: site changed: not blanked"); return -1; }
+    if (code_rw(TRACK_FN, (void *)site, 8, 1) || code_rw(TRACK_FN, cur, 8, 0) || memcmp(cur, site, 8)) { L("song line: site write failed"); return -1; }
+    return 0;
+}
+
 static void blank_song_line(uint64_t st) {
     if (g_pid <= 0 || g_blank_pid == g_pid) return;
     uint8_t s[8], c[48];
@@ -372,19 +392,17 @@ static void blank_song_line(uint64_t st) {
     int status = fb_code_write(BLANK_TAG, 0, c, n, NULL);
     if (status != PH_CODE_OK) { L("song line: code write: %s: not blanked", fb_code_err(status)); return; }
     if (fb_game_pid() != g_pid || !game_alive()) { L("song line: game changed: not blanked"); return; }
-    // PH_CODEW only covers allocated blocks. TRACK_FN is executable, outside PH_RODATAW.
-    uint8_t cur[8];
-    if (code_rw(TRACK_FN, cur, 8, 0) || memcmp(cur, before, 8)) { L("song line: site changed: not blanked"); return; }
     if (wr(var, &st, 8)) { L("song line: var write failed"); return; }
-    if (code_rw(TRACK_FN, site, 8, 1) || code_rw(TRACK_FN, cur, 8, 0) || memcmp(cur, site, 8)) {
-        uint64_t zero = 0; wr(var, &zero, 8);
-        L("song line: site write failed"); return;
-    }
+    // The jump: phoned writes it (FruitBasket 0.2.9, fb_hook_write) if the site still holds what we read, in one
+    // aligned store, and keeps the site ours for the game's run. An older phoned: our own write, as before.
+    int via = site_write(site, before, "in");
+    if (via < 0) { uint64_t zero = 0; wr(var, &zero, 8); return; }
     memcpy(g_site_orig, s, 8);
     memcpy(g_site_jump, site, 8);
+    g_site_via = via;
     g_blank_pid = g_pid; g_blank_var = var;
-    L("song line: blank in (site %llx -> cave %llx, %s)", (unsigned long long)TRACK_FN, (unsigned long long)cave,
-      s[0] == 0xE9 ? "chained" : "own prologue");
+    L("song line: blank in (site %llx -> cave %llx, %s, %s)", (unsigned long long)TRACK_FN, (unsigned long long)cave,
+      s[0] == 0xE9 ? "chained" : "own prologue", via ? "written by phoned" : "written by us");
 }
 
 static void unblank_song_line(void) {
@@ -392,6 +410,13 @@ static void unblank_song_line(void) {
     uint64_t zero = 0;
     if (wr(g_blank_var, &zero, 8)) L("song line: var clear failed");
     uint8_t s[8];
+#ifdef PH_CAP_HOOKW   // (FruitBasket 0.2.9's fbcode.h)
+    if (g_site_jump[0] && g_site_via) {   // what was there before back (chained: the other mod's jump), only if ours is still in
+        int status = fb_hook_write(BLANK_TAG, TRACK_FN, g_site_orig, g_site_jump, 8);
+        if (status == PH_CODE_BUSY) L("song line: site not ours any more: left as it is");
+        else if (status != PH_CODE_OK) L("song line: site restore failed: %s", fb_code_err(status));
+    } else
+#endif
     if (g_site_jump[0] && !code_rw(TRACK_FN, s, 8, 0) && !memcmp(s, g_site_jump, 8) &&
         code_rw(TRACK_FN, g_site_orig, 8, 1)) L("song line: site restore failed");
     g_blank_pid = 0;
