@@ -64,24 +64,21 @@ static void split(const char *s, char *artist, char *title, size_t n) {   // "Ar
 // the speaker settings (Settings page): the radio's "spk" reply "foot <0|1> out <tv|pad|both> padcar <0|1> vol <n> sync <ms> svc <0|1>"
 static int g_media = -1;   // the game's Media level (0..10: the Volume pill), -1 unknown (the on-foot volume then)
 static int g_muffle, g_car = 1;   // g_car: Settings "In a vehicle" not Off   // the game's headphones muffle the world (Settings)
-static int g_split, g_mf = -1, g_mc = -1, g_veh, g_overall = -1, g_padv = -1, g_psvc;   // g_padv: the controller's level (Settings), g_psvc: the service can set it   // separate on-foot / vehicle levels (Settings): on, each
-                                                                    // (0..10, -1 not yet); in a vehicle; the game's Overall
-static int g_foot = 1, g_padcar, g_sync, g_pocket, g_vol = 60, g_mode, g_radio = -1;
-static char g_delay_tx[32] = " ", g_status[160] = " ", g_station[64], g_footout[32] = " ";   // texts shown per page (page_texts)
+static int g_split, g_mf = -1, g_mc = -1, g_veh;   // separate on-foot / vehicle levels (Settings): on, each
+                                                                    // (0..10, -1 not yet); in a vehicle
+static int g_foot = 1, g_padcar, g_pocket, g_vol = 60, g_mode, g_radio = -1;
+static char g_status[160] = " ", g_station[64], g_footout[32] = " ";   // texts shown per page (page_texts)
 static int g_idle;   // the radio holds our track (another station, radio off, the pause menu)
 static int g_page; static char g_out[8] = "tv";
 static void speaker_poll(void) {
     char r[256], out[8] = "", tx[96]; int foot, padcar, vol, sync, svc = 0, lead = 0, pocket = 0, mode = 0, radio = -1, veh = 0, media = -1, split = 0, mf = -1, mc = -1, overall = -1, padv = -1, psvc = 0, muffle = 0, car = 1;
     if (radio_cmd("spk", r, sizeof r) || sscanf(r, "foot %d out %7s padcar %d vol %d sync %d svc %d carlead %d pocket %d mode %d radio %d veh %d media %d split %d mf %d mc %d overall %d pad %d psvc %d muffle %d car %d",
                                                 &foot, out, &padcar, &vol, &sync, &svc, &lead, &pocket, &mode, &radio, &veh, &media, &split, &mf, &mc, &overall, &padv, &psvc, &muffle, &car) < 5) {
-        snprintf(g_footout, sizeof g_footout, "Radio not running"); snprintf(g_delay_tx, sizeof g_delay_tx, " "); snprintf(g_status, sizeof g_status, " "); return;
+        snprintf(g_footout, sizeof g_footout, "Radio not running"); snprintf(g_status, sizeof g_status, " "); return;
     }
-    g_foot = foot; g_padcar = padcar; g_sync = sync; g_pocket = pocket; g_vol = vol; g_mode = mode; g_radio = radio; g_media = media; g_split = split; g_mf = mf; g_mc = mc; g_veh = veh; g_overall = overall; g_padv = padv; g_psvc = psvc; g_muffle = muffle; g_car = car;
+    g_foot = foot; g_padcar = padcar; g_pocket = pocket; g_vol = vol; g_mode = mode; g_radio = radio; g_media = media; g_split = split; g_mf = mf; g_mc = mc; g_veh = veh; g_muffle = muffle; g_car = car;
     snprintf(g_out, sizeof g_out, "%s", out);
     snprintf(g_footout, sizeof g_footout, "%s", !foot ? "Off" : !strcmp(out, "both") ? "TV + Controller" : !strcmp(out, "pad") ? "Controller" : "TV");
-    if (sync < 0) snprintf(g_delay_tx, sizeof g_delay_tx, "%d ms", -sync);
-    else if (sync > 0) snprintf(g_delay_tx, sizeof g_delay_tx, "TV %d ms", sync);
-    else snprintf(g_delay_tx, sizeof g_delay_tx, "Off");
     // the status line (Now Playing): where the radio plays and through what
     const char *fo = !strcmp(out, "both") ? "TV + Controller" : !strcmp(out, "pad") ? "Controller" : "TV";
     if (g_station[0]) snprintf(g_status, sizeof g_status, "%s \xc2\xb7 %s", veh ? "In a vehicle" : "On foot",   // (the station: the pill)
@@ -138,10 +135,7 @@ static void page_texts(void) {   // the slots shared between pages (layout.py: w
     else if (g_page == P_ARTIST) phone_text(4, g_art_name);
     else if (ALBUMPAGE(g_page)) { phone_text(4, g_alb_name); phone_text(6, g_alb_name); phone_text(7, g_alb_by); }
     else if (g_page == P_SETTINGS) {
-        if (g_overall >= 0) snprintf(v, sizeof v, "%d%%", g_overall * 10); else snprintf(v, sizeof v, "In the game");
-        phone_text(6, v);
-        if (g_padv < 0) snprintf(v, sizeof v, " "); else if (!g_psvc) snprintf(v, sizeof v, "%d%% (next game)", g_padv * 10); else snprintf(v, sizeof v, "%d%%", g_padv * 10);
-        phone_text(8, v); phone_text(4, g_delay_tx); phone_text(5, g_footout); src_summary(v, sizeof v); phone_text(2, v); phone_text(7, "On a game station: a new one when each song ends"); }
+        phone_text(5, g_footout); src_summary(v, sizeof v); phone_text(2, v); phone_text(7, "On a game station: a new one when each song ends"); }
 }
 static int g_tri = 1;   // Triangle opens us (the switch on page 0)
 static int g_widget = 1;   // the home screen widget (the card) shown; off while <dir>/widget-off exists
@@ -396,7 +390,6 @@ void app_tick(double t) {
     // 0.5 s; 0.2 s for 3 s after a station press (the pill's name, the art and the song follow the tune at once)
     if (t - g_tnp > (t < g_fast_until ? 0.2 : 0.5)) { g_tnp = t; now_playing(t); speaker_poll(); page_texts(); }
     if (t - g_tlist > 3.0) { g_tlist = t; list_refresh(); }   // the queue moves on as tracks end
-    if (g_page == P_SETTINGS) { phone_int(0, g_sync < 0 ? -g_sync : g_sync); phone_int(1, 500); }   // Settings: the delay bar
     else if (g_el >= 0 && g_tot > 0) {      // progress (the meter's Value/Maximum and the m:ss labels bind these)
         double el = g_playing ? t - g_anchor : g_el; if (el < 0) el = 0; if (el > g_tot) el = g_tot;
         phone_int(0, (int32_t)(el * 1000)); phone_int(1, g_tot * 1000);
@@ -469,14 +462,6 @@ void app_event(int ev) {
         g_fast_until = phone_now() + 3; g_tnp = 0;   // the tune's art and song: polled quicker
         radio_cmd(left ? "station -1" : "station 1", st, sizeof st); phone_log("station %s: %s", left ? "-1" : "+1", st[0] ? st : "no reply");
         g_tnp = 0; break;
-    case EV_FF_MASTER:              // Settings: the game's Overall level (a step of 10 %)
-        if (g_overall < 0) return;
-        g_overall += left ? -1 : 1; if (g_overall < 0) g_overall = 0; if (g_overall > 10) g_overall = 10;
-        snprintf(c, sizeof c, "overall %d", g_overall); radio_cmd(c, NULL, 0); page_texts(); return;
-    case EV_FF_PADVOL:              // Settings: the controller's own level (a step of 10 %)
-        if (g_padv < 0) return;
-        g_padv += left ? -1 : 1; if (g_padv < 0) g_padv = 0; if (g_padv > 10) g_padv = 10;
-        snprintf(c, sizeof c, "padvol %d", g_padv); radio_cmd(c, NULL, 0); page_texts(); return;
     case EV_FF_VOL: {               // the game's Media level (the radio everywhere, ours on foot too): a step of 10 %
         if (g_split && g_media >= 0) {   // separate levels: the one of where you are (on foot / in a vehicle)
             int *lv = g_veh ? &g_mc : &g_mf;
@@ -489,13 +474,6 @@ void app_event(int ev) {
         g_vol = left ? (g_vol - 1) / step * step : g_vol / step * step + step;
         if (g_vol < 0) g_vol = 0; if (g_vol > 100) g_vol = 100;
         snprintf(c, sizeof c, "footvol %d", g_vol); radio_cmd(c, NULL, 0); page_texts(); return; }
-    case EV_FF_SYNC: {              // the controller waits for the TV: + from Off = 10 ms (no jump: easy to hit); a tap
-        int r = phone_repeat(), step = r < 3 ? 1 : r < 10 ? 10 : 25, mag = g_sync < 0 ? -g_sync : 0;   // = 1 ms, held = 10 then
-        if (!mag) mag = left ? 0 : 10;                                                                  // 25 ms (on round numbers)
-        else if (left) mag = (mag + step - 1) / step * step - step;
-        else mag = mag / step * step + step;
-        g_sync = mag <= 0 ? 0 : mag > 500 ? -500 : -mag; }
-        snprintf(c, sizeof c, "sync %d", g_sync); radio_cmd(c, NULL, 0); phone_log("%s", c); break;
     case EV_FF_PAGE: { int r = phone_repeat(); page_move((left ? -1 : 1) * (r < 3 ? ROWS : 100)); return; }   // held: 100 at a time
     case EV_FF_REFRESH:   // Sources' Sign in & manage (the radio's sources page in the PS5 browser, loopback only);
         if (g_page == P_SOURCES) { phone_log("sources page: rc %d", phone_open_url("http://127.0.0.1:9114/")); return; }   // the Library's Refresh
@@ -530,6 +508,6 @@ void app_event(int ev) {
             if (ev == add_ev[i] && g_kind[i] == 'o') { snprintf(c, sizeof c, "enqueue %d", g_idx[i]); radio_cmd(c, NULL, 0); phone_log("%s", c); break; }
         }
     } }
-    if (ev == EV_FF_PADCAR || ev == EV_FF_FOOTOUT || ev == EV_FF_SYNC) speaker_poll();
+    if (ev == EV_FF_PADCAR || ev == EV_FF_FOOTOUT) speaker_poll();
     g_tnp = 0; g_tlist = phone_now() - 2.7;   // now playing right away, the list a moment later (the radio switches tracks)
 }

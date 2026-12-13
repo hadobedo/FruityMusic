@@ -7,7 +7,7 @@ with phone_page), 11 an album (its tracks), 12 the same from an artist (so Back 
 Values (app.c):
   INT(4): the transport glyph: bit 0 a game station, bit 1 playing (0/1 Play, 2 Pause, 3 Stop); INT(5): the shuffle button (now_playing);
   INT(6): bit 0 station shuffle on, bit 1 separate on-foot / vehicle volume, bit 2 headphones muffle (Settings)
-  INT(0) / INT(1): the track's elapsed / length ms; length 0 (a game station: always) hides the bar and times (Settings: the controller delay and its max)
+  INT(0) / INT(1): the track's elapsed / length ms; length 0 (a game station: always) hides the bar and times
   INT(2) (STATE): bit 0 playing, 1 shuffle, 2 Triangle opens us, 3 the home screen widget, 4 radio on foot, 5 the controller in
          the car, 6 pocket radio, 7 the car: the controller alone (7 without 5: the car Off)
   TEXT(0) title, TEXT(1) artist (also the home screen card's)
@@ -15,7 +15,7 @@ Values (app.c):
          the right column (a track's length, >, "Playing"); "~n~" between lines, the range line under the rows
   Now Playing: TEXT(2) where it plays, TEXT(4) the volume (split: on foot / in a vehicle, where you are), TEXT(6) the station the radio is on; Library: TEXT(2) what the sources have; an artist / album: TEXT(4)
          its title; an album: TEXT(6) its name, TEXT(7) artist · tracks;
-  Settings: TEXT(2) the sources, TEXT(4) the controller delay, TEXT(5) on foot's output, TEXT(6) the TV volume (the game's Overall), TEXT(8) the controller's"""
+  Settings: TEXT(2) the sources, TEXT(5) on foot's output"""
 import os, sys
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(os.environ.get('FRUITBASKET') or os.path.join(HERE, '../FruitBasket'), 'sdk/layout'))   # the SDK
@@ -366,13 +366,9 @@ def car_row():
     return cstep('CarOut', 'FF_PADCAR', 'In a vehicle', vw=OUT_VW, size=OUT_SIZE, minus='‹', plus='›', extra=labels)
 @app.page(SETTINGS)
 def settings():
-    volume = [cstep('Master', 'FF_MASTER', 'TV', binding=bind_text(TEXT(6)), vw=OUT_VW, size=OUT_SIZE), hair('RECT_Sep'),
-              cstep('PadVol', 'FF_PADVOL', 'Controller', binding=bind_text(TEXT(8)), vw=OUT_VW, size=OUT_SIZE), hair('RECT_Sep'),
-              split_cell()]
+    volume = [split_cell()]
     plays = [cstep('FootOut', 'FF_FOOTOUT', 'On foot', binding=bind_text(TEXT(5)), vw=OUT_VW, size=OUT_SIZE, minus='‹', plus='›'),
-             hair('RECT_Sep'), car_row(), hair('RECT_Sep'),
-             cslider('Delay', 'FF_SYNC', 'Controller delay', INT(0), INT(1), binding=bind_text(TEXT(4)), hint='Tap for 1 ms · hold to go faster'),
-             hair('RECT_Sep'), muffle_cell()]
+             hair('RECT_Sep'), car_row(), hair('RECT_Sep'), muffle_cell()]
     app_rows = [switch_cell('Triangle', 'Triangle opens FruityMusic', 'FF_TRIANGLE', TRI_ON),
                 switch_cell('Widget', 'Home screen widget', 'FF_WIDGET', WIDGET_ON),
                 hop_cell(),
@@ -380,7 +376,7 @@ def settings():
     about = [cell('CELL_Sources', 'Music sources', chevron=True, behaviors=[focusable(), selectable(goto(SOURCES))], sub_binding=bind_text(TEXT(2))),
              cell('CELL_About', 'About FruityMusic', value='v' + app.version, chevron=True, sep=False, behaviors=[focusable(), selectable(goto(ui.ABOUT))])]
     return stack('STACK_Settings', [header('Where the music plays'), group('Plays', plays), header('Volume'), group('Volume', volume),
-                                    footnote('TV: the game\'s Overall level (all of the game\'s sound). Controller: the radio on the controller\'s speaker. Separate vehicle volume: Now Playing\'s Volume is the level of where you are, on foot or in a vehicle.'),
+                                    footnote('Now Playing\'s Volume is the level of where you are, on foot or in a vehicle. The TV and controller volume and the controller delay are in FruitBasket: Credits & Settings > App audio.'),
                                     header('App'), group('App', app_rows),
                                     header('FruityMusic'), group('About', about)], LP(), padding=0)
 

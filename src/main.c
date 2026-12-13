@@ -81,16 +81,29 @@ static int g_media = -1, g_overall = -1;   // the game's levels, -1 = unknown
 // split_volume=1: one Media level on foot (media_foot) and one in a vehicle (media_car), put into the game's Media
 // setting whenever you get in / out; a change of Media made in the pause menu is kept as the level of where you are
 static int g_split, g_lvl_foot = -1, g_lvl_car = -1, g_lvl_want = -1;
-static int g_pad_vol = 10;   // pad_volume 0..10: the controller's own level, in place of the game's Overall (the TV's)
+// FruitBasket's App audio page (/data/fruitbasket/audio.settings, FruitBasket sdk/runtime/audio_settings.h v3): the TV
+// and controller volume (0..100) and the controller delay, shared by every app. No file: FruitBasket's defaults.
+static int g_tv_pct = 100, g_pad_pct = 30;
+static int fb_audio_read(void) {   // 1 when something changed
+    struct { uint8_t version, tv_volume, pad_volume, unused; uint16_t pad_ms; } p = {3, 100, 30, 0, 220};
+    FILE *f = fopen("/data/fruitbasket/audio.settings", "rb");
+    if (f) { if (fread(&p, 1, sizeof p, f) != sizeof p) p.version = 0; fclose(f); }
+    if (p.version != 3 || p.tv_volume > 100 || p.pad_volume > 100 || p.pad_ms > 500) p = (__typeof__(p)){3, 100, 30, 0, 220};
+    int sync = -(int)p.pad_ms;
+    if (p.tv_volume == g_tv_pct && p.pad_volume == g_pad_pct && sync == g_sync_ms) return 0;
+    g_tv_pct = p.tv_volume; g_pad_pct = p.pad_volume; g_sync_ms = sync;
+    L("speaker: App audio TV %d%%, controller %d%%, controller delay %d ms", g_tv_pct, g_pad_pct, -g_sync_ms);
+    return 1;
+}
 static double g_our_gain_db;   // our_gain_db: our music into the game's radio, in dB (<= 0; diagnostics: "level:" lines)
 static void apply_gain(void) { pt_gain((int)(32768.0 * pow(10.0, g_our_gain_db / 20.0))); }
 static int spk_volume(void) {
-    if (g_media >= 0) return g_foot_vol * g_media * g_overall / 100;
-    return g_radiovol < 0 ? g_foot_vol : g_foot_vol * g_radiovol / 10;
+    int v = g_media >= 0 ? g_foot_vol * g_media * g_overall / 100 : g_radiovol < 0 ? g_foot_vol : g_foot_vol * g_radiovol / 10;
+    return v * g_tv_pct / 100;
 }
-static int pad_volume(void) {   // the controller's port: the same as the TV's with the controller level for Overall
-    if (g_media >= 0) return g_foot_vol * g_media * g_pad_vol / 100;
-    return spk_volume() * g_pad_vol / 10;
+static int pad_volume(void) {   // the controller's port: the TV's level with App audio's controller volume for Overall and TV
+    if (g_media >= 0) return g_foot_vol * g_media * g_pad_pct / 1000;
+    return (g_radiovol < 0 ? g_foot_vol : g_foot_vol * g_radiovol / 10) * g_pad_pct / 100;
 }
 static void read_radiovol(void) {
     FILE *f = fopen("/data/vi-patch/radiovol.txt", "r"); int v = -1;
@@ -124,9 +137,9 @@ static void load_settings(void) {
                   "# speaker) or both. pad_car=1: the controller speaker also plays in the car, 2: only it (the TV silent). foot_volume: 0..100\n"
                   "# headphone_muffle=1: keep the game's muffling of the world while the radio plays on in-game headphones\n"
                   "headphone_muffle=0\n"
-                  "# sync_ms: lines the controller up with the TV: < 0 holds the controller back (a TV on Bluetooth speakers is late),\n# > 0 holds the TV back (on foot, TV + Controller)\n"
+                  "# the TV and controller volume and the controller delay: FruitBasket > Credits & Settings > App audio\n"
                   "# car=0: in a vehicle the music pauses and the vehicle's radio goes off (foot=0: the same on foot)\n"
-                  "foot=1\ncar=1\nfoot_out=tv\npad_car=0\nfoot_volume=60\nsync_ms=0\npocket=1\n", f);
+                  "foot=1\ncar=1\nfoot_out=tv\npad_car=0\nfoot_volume=60\npocket=1\n", f);
             fclose(f);
         }
         return;
@@ -148,7 +161,6 @@ static void load_settings(void) {
         else if (!strncmp(l, "foot_out=", 9)) g_foot_out = out_of(l + 9);
         else if (!strncmp(l, "pad_car=", 8)) { g_pad_car = atoi(l + 8); if (g_pad_car < 0 || g_pad_car > 2) g_pad_car = 1; }
         else if (!strncmp(l, "pocket=", 7)) { g_pocket = atoi(l + 7) != 0; has_pocket = 1; }
-        else if (!strncmp(l, "sync_ms=", 8)) g_sync_ms = atoi(l + 8);
         else if (!strncmp(l, "car_lead_ms=", 12)) g_car_lead = atoi(l + 12);
         else if (!strncmp(l, "our_lead_ms=", 12)) g_our_lead = atoi(l + 12);
         else if (!strncmp(l, "auto_level=", 11)) pt_autolevel(atoi(l + 11) != 0);
@@ -156,7 +168,6 @@ static void load_settings(void) {
         else if (!strncmp(l, "split_volume=", 13)) g_split = atoi(l + 13) != 0;
         else if (!strncmp(l, "media_foot=", 11)) { g_lvl_foot = atoi(l + 11); if (g_lvl_foot > 10) g_lvl_foot = 10; if (g_lvl_foot < -1) g_lvl_foot = -1; }
         else if (!strncmp(l, "media_car=", 10)) { g_lvl_car = atoi(l + 10); if (g_lvl_car > 10) g_lvl_car = 10; if (g_lvl_car < -1) g_lvl_car = -1; }
-        else if (!strncmp(l, "pad_volume=", 11)) { g_pad_vol = atoi(l + 11); if (g_pad_vol < 0) g_pad_vol = 0; if (g_pad_vol > 10) g_pad_vol = 10; }
         else if (!strncmp(l, "foot_volume=", 12)) { g_foot_vol = atoi(l + 12); if (g_foot_vol < 0) g_foot_vol = 0; if (g_foot_vol > 100) g_foot_vol = 100; }
     }
     if (has_pocket) g_foot = g_pocket;   // one switch (pocket radio): the newer key wins
@@ -539,12 +550,6 @@ static int do_cmd(const char *c) {
         L("volume: our music %.1f dB into the game's radio", g_our_gain_db);
         return C_NONE;
     }
-    if (!strncmp(c, "padvol ", 7)) {   // "padvol <0..10>": the controller's own level (the TV's is the game's Overall)
-        char v[8]; g_pad_vol = atoi(c + 7); if (g_pad_vol < 0) g_pad_vol = 0; if (g_pad_vol > 10) g_pad_vol = 10;
-        snprintf(v, sizeof v, "%d", g_pad_vol); save_setting("pad_volume", v); apply_spk();
-        L("volume: controller level %d (service v%d%s)", g_pad_vol, spk_version(), spk_version() >= 7 ? "" : ": applies once v7 is loaded, with no game running");
-        return C_NONE;
-    }
     if (!strncmp(c, "overall ", 8)) {   // "overall <0..10>": the game's Overall level (master: the TV and the controller)
         int v = atoi(c + 8), r = !g_game_ok ? -9 : pt_game_paused() ? -8 : game_overall_set(v);
         L("volume: Overall %d (%s)", v, r ? "not set" : "set");
@@ -558,16 +563,12 @@ static int do_cmd(const char *c) {
         return C_NONE;
     }
     if (!strncmp(c, "shuffle", 7)) { toggle_shuffle(); return C_NONE; }
-    if (!strncmp(c, "footout", 7) || !strncmp(c, "footvol", 7) || !strncmp(c, "foot", 4) || !strncmp(c, "padcar", 6) || !strncmp(c, "sync", 4) || !strncmp(c, "carlead", 7) || !strncmp(c, "ourlead", 7)) {
+    if (!strncmp(c, "footout", 7) || !strncmp(c, "footvol", 7) || !strncmp(c, "foot", 4) || !strncmp(c, "padcar", 6) || !strncmp(c, "carlead", 7) || !strncmp(c, "ourlead", 7)) {
         char v[16];
         if (!strncmp(c, "ourlead", 7)) { g_our_lead = atoi(c + 7); if (g_our_lead > 300) g_our_lead = 300; if (g_our_lead < -300) g_our_lead = -300;
                                           snprintf(v, sizeof v, "%d", g_our_lead); save_setting("our_lead_ms", v); }
         else if (!strncmp(c, "carlead", 7)) { g_car_lead = atoi(c + 7); if (g_car_lead > 300) g_car_lead = 300; if (g_car_lead < -300) g_car_lead = -300;
                                           snprintf(v, sizeof v, "%d", g_car_lead); save_setting("car_lead_ms", v); }
-        else if (!strncmp(c, "sync", 4)) { const char *a = c + 4; while (*a == ' ') a++;
-                                      g_sync_ms = atoi(a);
-                                      if (g_sync_ms > 500) g_sync_ms = 500; if (g_sync_ms < -500) g_sync_ms = -500;
-                                      snprintf(v, sizeof v, "%d", g_sync_ms); save_setting("sync_ms", v); }
         else if (!strncmp(c, "footout", 7)) { g_foot_out = out_of(c + 8); save_setting("foot_out", out_name(g_foot_out)); }
         else if (!strncmp(c, "footvol", 7)) { g_foot_vol = atoi(c + 7); if (g_foot_vol < 0) g_foot_vol = 0; if (g_foot_vol > 100) g_foot_vol = 100;
                                               snprintf(v, sizeof v, "%d", g_foot_vol); save_setting("foot_volume", v); }
@@ -1085,7 +1086,7 @@ static int poll_cmd(void) {
         else if (!strncmp(c, "spk", 3))   // the speaker settings (phone app's Settings page)
             m = snprintf(a, sizeof a, "foot %d out %s padcar %d vol %d sync %d svc %d carlead %d pocket %d mode %d radio %d veh %d media %d split %d mf %d mc %d overall %d pad %d psvc %d muffle %d car %d", g_foot,
                          out_name(g_foot_out), g_pad_car, g_foot_vol, g_sync_ms, spk_connected(), g_car_lead, g_pocket, spk_mode(),
-                         g_game_ok ? pt_radio_on() : -1, g_game_ok ? pt_in_vehicle() : 0, g_media, g_split, g_lvl_foot, g_lvl_car, g_overall, g_pad_vol, spk_version() >= 7, g_headphone_muffle, g_car);
+                         g_game_ok ? pt_radio_on() : -1, g_game_ok ? pt_in_vehicle() : 0, g_media, g_split, g_lvl_foot, g_lvl_car, g_overall, g_pad_pct / 10, spk_version() >= 7, g_headphone_muffle, g_car);
         if (m >= 0) {
             if (m > (int)sizeof a - 1) m = (int)sizeof a - 1;
             sendto(g_ctl, a, (size_t)m, 0, (struct sockaddr *)&from, fl);
@@ -1142,7 +1143,7 @@ static int poll_game(void) {
     if (t - g_feed_t >= 0.25) {
         g_feed_t = t;
         static double lv_t; if (t - lv_t >= 20) { lv_t = t; pt_levels(); }
-        static double rv_t; if (t - rv_t >= 1) { rv_t = t; int o = g_radiovol; read_radiovol(); if (read_media() || o != g_radiovol) apply_spk(); }
+        static double rv_t; if (t - rv_t >= 1) { rv_t = t; int o = g_radiovol; read_radiovol(); int fb = fb_audio_read(); if (read_media() || o != g_radiovol || fb) apply_spk(); }
         static int hook_in, hook_tries; static double hook_t;   // the TV mute hook (controller only in the car): put in when
         if ((g_pad_car == 2 || (g_foot && (g_foot_out & 3) == SPK_PAD)) && g_game_ok && g_station && !hook_in && hook_tries < 20 && t - hook_t >= 3) {   // wanted; retried (a
             hook_t = t; hook_tries++;                                                                       // read can fail at start)
@@ -1359,7 +1360,7 @@ int main(void) {
         else L("control port %d busy: using %d", CTL_PORT, CTL_PORT_ALT);
     }
 
-    load_settings(); apply_gain();
+    load_settings(); fb_audio_read(); apply_gain();
     // Starts paused: nothing plays on its own (on foot the speaker service would start our music at once). It plays
     // when the game's radio is tuned to our station (the wheel, a car left on it) or on Play.
     g_user_pause = 1; apply_pause();
