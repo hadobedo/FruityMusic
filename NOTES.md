@@ -35,8 +35,8 @@ addresses as RVAs, but this code used them as VAs. Fixed to VA (+0x400000):
 | icon slots | 0xE76F230 | 0xEB6F230 | 0x4ADE62 |
 | texture vtable | 0xA398C50 | 0xA798C50 | set at 0x1081D77 |
 | event manager (live label) | 0xE7688E0 | 0xEB688E0 | 15 rip refs, e.g. 0x33ADC6A |
-| label buffers / blank var | 0xE7C6CC0 / 0xE7C6D80 / 0xE7C6E78 | 0xEBC6CC0 / 0xEBC6D80 / 0xEBC6E78 | bss memsz ends at 0xEBC54E8 |
-| song-line site / cave | 0x1B482B0 / 0x8F6B5A0 | 0x1F482B0 / 0x936B5A0 | function prologue, page padding |
+| legacy label buffers / blank var | 0xE7C6CC0 / 0xE7C6D80 / 0xE7C6E78 | 0xEBC6CC0 / 0xEBC6D80 / 0xEBC6E78 | bss memsz ends at 0xEBC54E8 |
+| song-line site / legacy cave | 0x1B482B0 / 0x8F6B5A0 | 0x1F482B0 / 0x936B5A0 | function prologue, page padding |
 
 The radio-object and passthrough addresses were already VAs (0xE0EC6C0: 357 rip refs; 0xE179E00: 198; 0xE133F80: 26).
 
@@ -184,8 +184,12 @@ The rest:
 - **Song-line blank**: our cave (from GTA6-FM-jellyfin st_blank, hadobedo commit 3b92a62), extended. On the
   original prologue the cave runs the 7 displaced bytes and jumps back to +7. The site is patched with one 8-byte
   write (`jmp cave; nop; nop` + the original 8th byte). On a site another payload already jumped, it chains as before.
-  The cave is removed on `stop`. Code pages are written with the SDK's `kernel_get/set_vmem_protection` (+RW, keep
-  X, restore), wrapped by kwrap's mutex.
+  phoned gives `fruitymusic.blank` 48 bytes near the site and writes the 38-byte prologue version or 31-byte
+  chain. The station pointer lives in `fruitymusic.data`. Only the legacy hook used the padding above.
+  The site itself is executable and outside the allocated block, so neither phoned write API covers it.
+  The radio checks the site again and writes through the game's page tables without changing page protections.
+  On `stop` it clears the station pointer and restores the site if it still matches the jump it installed.
+  A radio that inherited a live jump leaves it in place with the blank disabled.
 - **R2 / L2 / L3 when not tuned**: the wheel counts as on our station when it is tuned **or** the wheel's newest
   "station focused" event in its queue points at our wheel index (our live-label reader). The trigger tap/hold
   logic is ours from GTA6-FM-jellyfin (commit 3db678f).

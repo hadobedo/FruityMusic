@@ -28,7 +28,7 @@ SRCS    := src/main.c \
            src/spk/spk.c src/spk/inject.c src/spk/blob.S
 # the speaker service: its own payload ELF, run inside SceShellUI (src/spk/service.c), linked in by blob.S
 SPK_ELF := build/spk_service.elf
-HDRS    := $(wildcard src/*.h src/*/*.h)
+HDRS    := $(wildcard src/*.h src/*/*.h) $(FRUITBASKET)/sdk/runtime/fbcode.h $(FRUITBASKET)/sdk/runtime/proto.h
 # every kernel_* call goes through kwrap.c's mutex (the SDK's kernel r/w primitive is not thread-safe)
 WRAP    := -Wl,--wrap=kernel_copyin,--wrap=kernel_copyout,--wrap=kernel_proc_copyin,--wrap=kernel_proc_copyout,--wrap=kernel_getlong,--wrap=kernel_get_proc,--wrap=kernel_get_vmem_protection,--wrap=kernel_set_vmem_protection
 LIBS    := -lSceNet -lSceSsl -lSceHttp -lkernel_sys -lpthread -lkernel
@@ -47,7 +47,7 @@ build/radio_audio_test: tests/radio_audio.c src/radio/pcm_history.h src/spk/copy
 	$(HOST_CC) -std=c11 -O2 -Wall -Wextra -Werror -o $@ $<
 
 $(OUT): $(SRCS) $(HDRS) $(SPK_ELF) Makefile
-	$(CC) $(CFLAGS) -DSPK_ELF='"$(SPK_ELF)"' -o $@ $(SRCS) $(WRAP) $(LIBS)
+	$(CC) $(CFLAGS) -I$(FRUITBASKET)/sdk/runtime -DSPK_ELF='"$(SPK_ELF)"' -o $@ $(SRCS) $(WRAP) $(LIBS)
 
 $(SPK_ELF): src/spk/service.c src/spk/proto.h src/spk/mix.h Makefile
 	mkdir -p build

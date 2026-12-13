@@ -2,9 +2,8 @@
 // buttons and the icon.
 // Copyright (C) 2026 hadobedo. GPL-3.0-or-later (see LICENSE).
 //
-// Mostly plain reads and writes of game data through the SDK's kernel_proc_copyin / copyout. One code cave (the
-// song-line blank, 32 bytes in the code segment's page padding) is the only code change; it is taken out again on
-// "stop". Addresses are runtime VAs (image at 0x400000) of PPSA38500 v01.002.001. Every "(game fact: ...)" below
+// phoned supplies the song-line cave. On stop we clear its station and restore our jump if still installed.
+// Addresses are runtime VAs (image at 0x400000) of PPSA38500 v01.002.001. Every "(game fact: ...)" below
 // was checked in the game code; NOTES.md lists the function and instructions for each.
 #include <math.h>
 #include <stdio.h>
@@ -19,7 +18,7 @@
 #include <sys/user.h>
 #include <ps5/kernel.h>
 #include "game.h"
-#include "fb/fbcode.h"
+#include <fbcode.h>
 #include "cover.h"
 #include "../config.h"
 
@@ -85,8 +84,7 @@ static uint64_t data_ptr(uint32_t off);
 
 // song line: "current track of a station" (rdi = station) returns NULL for ours
 #define TRACK_FN     0x1F482B0ull   // (game fact: walks station +0x14 / +0x18 track objects; prologue below)
-static uint64_t cave_at(int k, const char *tag, uint32_t len, uint64_t near);
-#define BLANK_CAVE   cave_at(0, "fruitymusic.blank", 48, TRACK_FN)
+#define BLANK_TAG    "fruitymusic.blank"
 #define OLD_BLANK_CAVE 0x936B5A0ull // (older builds: page padding after the code segment)
 #define BLANK_VAR    data_ptr(0)    // u64: our station
 static const uint8_t TRACK_PROLOGUE[7] = { 0x55, 0x48, 0x89, 0xE5, 0x41, 0x56, 0x53 };  // push rbp; mov rbp,rsp; push r14; push rbx
@@ -161,7 +159,7 @@ static int code_rw(uint64_t a, void *v, size_t n, int write) {
     return 0;
 }
 
-// ---- code and data space from phoned (FruitBasket 0.2+, fb/fbcode.h) ----
+// ---- code and data space from phoned (FruitBasket 0.2+, fbcode.h) ----
 // Code blocks come from phoned's pool (rel32 reach to near checked), never from fixed places in the eboot's padding;
 // a new block holds ud2 (0f 0b). Code pages are execute-only: no cave reads data from a code block (data: data_ptr).
 // Same tag, same address for the game's run (a restarted radio finds its caves). Asked again 10 s after a failure.
@@ -171,6 +169,7 @@ static uint64_t cave_at(int k, const char *tag, uint32_t len, uint64_t near) {
     if (pid[k] == g_pid && at[k]) return at[k];
     if (pid[k] == g_pid && now_s() - fail_t[k] < 10) return 0;
     int st = 0; uint64_t a = fb_code_alloc(tag, len, near, &st);
+    if (a && fb_game_pid() && fb_game_pid() != g_pid) { L("code space: %s: game changed", tag); return 0; }
     pid[k] = g_pid; at[k] = a;
     if (a) L("code space: %s at %llx (%u bytes)", tag, (unsigned long long)a, len);
     else { fail_t[k] = now_s(); L("code space: %s: %s", tag, fb_code_err(st)); }
@@ -182,6 +181,7 @@ static uint64_t data_ptr(uint32_t off) {
     if (pid == g_pid && at) return at + off;
     if (pid == g_pid && now_s() - fail_t < 10) return 0;
     int st = 0; uint64_t a = fb_data_alloc("fruitymusic.data", 0x280, &st);
+    if (a && fb_game_pid() && fb_game_pid() != g_pid) { L("data space: game changed"); return 0; }
     pid = g_pid; at = a;
     if (a) L("data space: fruitymusic.data at %llx (0x280 bytes)", (unsigned long long)a);
     else { fail_t = now_s(); L("data space: %s", fb_code_err(st)); }
@@ -305,35 +305,41 @@ uint64_t game_station_setup(void) {
 // Cave: if (rdi == [var] && rdi) return NULL; else <the site's own first 7 bytes>, jmp site + 7 (var by imm64: data
 // space). If another payload already put a jmp on the site, the cave chains to that jmp's target instead.
 #define BH 26   // the cave's head; then the prologue + jmp (38 bytes) or the chain jmp (31)
-static uint8_t g_site_orig[8];
-static int g_blank_on;
-static uint64_t g_blank_cave;
+static uint8_t g_site_orig[8], g_site_jump[8];
+static pid_t g_blank_pid;
+static uint64_t g_blank_var;
 
-static int old_site_bytes(uint64_t cave, int h, const uint8_t s[8], uint8_t out[8]) {   // the site before the cave at
-    uint8_t k[40];                                                                          // cave (head h) went in
-    if (code_rw(cave, k, sizeof k, 0)) return -1;
-    if (!memcmp(k + h, TRACK_PROLOGUE, 7) && k[h + 7] == 0xE9) { memcpy(out, TRACK_PROLOGUE, 7); out[7] = s[7]; return 0; }
-    if (k[h] == 0xE9) {
-        int32_t cr; memcpy(&cr, k + h + 1, 4);
-        int32_t orel = (int32_t)(cave + h + 5 + (int64_t)cr - (TRACK_FN + 5));
-        memcpy(out, s, 8); memcpy(out + 1, &orel, 4); return 0;
-    }
-    return -1;
-}
 static void blank_song_line(uint64_t st) {
-    if (g_blank_on) return;
-    uint64_t cave = BLANK_CAVE, var = BLANK_VAR;
-    if (!cave || !var) { L("song line: no code / data space: not blanked"); return; }
+    if (g_pid <= 0 || g_blank_pid == g_pid) return;
     uint8_t s[8], c[48];
-    if (wr(var, &st, 8)) { L("song line: var write failed"); return; }
+    uint64_t cave = cave_at(0, BLANK_TAG, sizeof c, TRACK_FN);
+    if (!cave || fb_game_pid() != g_pid) { L("song line: no code space for this game: not blanked"); return; }
+    uint64_t var = BLANK_VAR;
+    if (!var || fb_game_pid() != g_pid) { L("song line: no data space for this game: not blanked"); return; }
     if (code_rw(TRACK_FN, s, 8, 0)) { L("song line: site unreadable"); return; }
-    if (s[0] == 0xE9) {                       // an older build's cave (a fixed place): the site as it was before it
+    uint8_t before[8];
+    memcpy(before, s, 8);
+    if (s[0] == 0xE9) {
         int32_t rel; memcpy(&rel, s + 1, 4);
-        if (TRACK_FN + 5 + (int64_t)rel == OLD_BLANK_CAVE) {
-            uint8_t o[8];
-            if (old_site_bytes(OLD_BLANK_CAVE, 20, s, o) || code_rw(TRACK_FN, o, 8, 1)) { L("song line: an older build's cave in: not changed"); return; }
-            memcpy(s, o, 8);
-            L("song line: an older build's cave taken out");
+        uint64_t target = TRACK_FN + 5 + (int64_t)rel;
+        if (target == cave) {   // a radio restarted without stop: keep the live chain, disable by data on stop
+            if (wr(var, &st, 8)) { L("song line: var write failed"); return; }
+            g_blank_pid = g_pid; g_blank_var = var;
+            memset(g_site_jump, 0, sizeof g_site_jump);
+            L("song line: blank already in");
+            return;
+        }
+        if (target == OLD_BLANK_CAVE) {
+            // Recover the displaced instructions from the legacy image only. Never install a jump to it.
+            uint8_t tail[8];
+            if (code_rw(OLD_BLANK_CAVE + 20, tail, sizeof tail, 0)) { L("song line: legacy tail unreadable"); return; }
+            if (!memcmp(tail, TRACK_PROLOGUE, 7) && tail[7] == 0xE9) memcpy(s, tail, 7);
+            else if (tail[0] == 0xE9) {
+                memcpy(&rel, tail + 1, 4);
+                int64_t delta = (int64_t)OLD_BLANK_CAVE + 25 + rel - (int64_t)(TRACK_FN + 5);
+                if (delta != (int32_t)delta) { L("song line: legacy jump out of range"); return; }
+                rel = (int32_t)delta; memcpy(s + 1, &rel, 4);
+            } else { L("song line: unknown legacy tail"); return; }
         }
     }
     static const uint8_t head[BH] = { 0x48, 0xB8, 0, 0, 0, 0, 0, 0, 0, 0,   // mov rax, imm64 var
@@ -341,55 +347,54 @@ static void blank_song_line(uint64_t st) {
                                       0x48, 0x85, 0xC0, 0x74, 0x08,        // test rax, rax; je cont
                                       0x48, 0x39, 0xC7, 0x75, 0x03,        // cmp rdi, rax; jne cont
                                       0x31, 0xC0, 0xC3 };                  // xor eax, eax; ret
-    memset(c, 0xCC, sizeof c);
     memcpy(c, head, sizeof head);
     memcpy(c + 2, &var, 8);
-    size_t cn; int32_t r2;
     uint8_t site[8];
     memcpy(site, s, 8);
-    if (s[0] == 0xE9) {                       // someone's jmp: chain to its target
+    size_t n = BH;
+    uint64_t resume = TRACK_FN + 7;
+    if (s[0] == 0xE9) {
         int32_t rel; memcpy(&rel, s + 1, 4);
-        uint64_t old = TRACK_FN + 5 + (int64_t)rel;
-        if (old == cave) {                    // an earlier run's: its cave tells what the site was
-            if (old_site_bytes(cave, BH, s, g_site_orig)) return;
-            g_blank_on = 1; g_blank_cave = cave;
-            L("song line: blank already in");
-            return;
-        }
-        c[BH] = 0xE9; r2 = (int32_t)(old - (cave + BH + 5)); memcpy(c + BH + 1, &r2, 4); cn = BH + 5;
-        int32_t nrel = (int32_t)(cave - (TRACK_FN + 5)); memcpy(site + 1, &nrel, 4);
+        resume = TRACK_FN + 5 + (int64_t)rel;
+        if (resume == cave || resume == OLD_BLANK_CAVE) { L("song line: recursive jump"); return; }
     } else if (!memcmp(s, TRACK_PROLOGUE, 7)) {
-        memcpy(c + BH, TRACK_PROLOGUE, 7);
-        c[BH + 7] = 0xE9; r2 = (int32_t)(TRACK_FN + 7 - (cave + BH + 12)); memcpy(c + BH + 8, &r2, 4); cn = BH + 12;
-        int32_t nrel = (int32_t)(cave - (TRACK_FN + 5));
-        site[0] = 0xE9; memcpy(site + 1, &nrel, 4); site[5] = 0x90; site[6] = 0x90;   // byte 7 stays
+        memcpy(c + n, TRACK_PROLOGUE, 7); n += 7;
+        site[5] = site[6] = 0x90;
     } else { L("song line: unexpected site bytes %02x %02x %02x: not blanked", s[0], s[1], s[2]); return; }
-    uint8_t cur[48];
-    if (code_rw(cave, cur, sizeof cur, 0)) { L("song line: cave area unreadable"); return; }
-    if (memcmp(cur, c, cn)) {
-        if (!blk_free(cur, sizeof cur)) { L("song line: cave block holds something else"); return; }
-        if (code_rw(cave, c, cn, 1) || code_rw(cave, cur, cn, 0) || memcmp(cur, c, cn)) { L("song line: cave write failed"); return; }
+    int64_t back = (int64_t)resume - (int64_t)(cave + n + 5);
+    int64_t into = (int64_t)cave - (int64_t)(TRACK_FN + 5);
+    if (back != (int32_t)back || into != (int32_t)into) { L("song line: jump out of range"); return; }
+    int32_t rel = (int32_t)back;
+    c[n++] = 0xE9; memcpy(c + n, &rel, 4); n += 4;
+    rel = (int32_t)into;
+    site[0] = 0xE9; memcpy(site + 1, &rel, 4);
+
+    int status = fb_code_write(BLANK_TAG, 0, c, n, NULL);
+    if (status != PH_CODE_OK) { L("song line: code write: %s: not blanked", fb_code_err(status)); return; }
+    if (fb_game_pid() != g_pid || !game_alive()) { L("song line: game changed: not blanked"); return; }
+    // PH_CODEW only covers allocated blocks. TRACK_FN is executable, outside PH_RODATAW.
+    uint8_t cur[8];
+    if (code_rw(TRACK_FN, cur, 8, 0) || memcmp(cur, before, 8)) { L("song line: site changed: not blanked"); return; }
+    if (wr(var, &st, 8)) { L("song line: var write failed"); return; }
+    if (code_rw(TRACK_FN, site, 8, 1) || code_rw(TRACK_FN, cur, 8, 0) || memcmp(cur, site, 8)) {
+        uint64_t zero = 0; wr(var, &zero, 8);
+        L("song line: site write failed"); return;
     }
-    if (code_rw(TRACK_FN, site, 8, 1)) { L("song line: site write failed"); return; }   // one 8-byte write
     memcpy(g_site_orig, s, 8);
-    g_blank_on = 1; g_blank_cave = cave;
+    memcpy(g_site_jump, site, 8);
+    g_blank_pid = g_pid; g_blank_var = var;
     L("song line: blank in (site %llx -> cave %llx, %s)", (unsigned long long)TRACK_FN, (unsigned long long)cave,
       s[0] == 0xE9 ? "chained" : "own prologue");
 }
 
 static void unblank_song_line(void) {
-    if (!g_blank_on) return;
+    if (g_pid <= 0 || g_blank_pid != g_pid) return;
+    uint64_t zero = 0;
+    if (wr(g_blank_var, &zero, 8)) L("song line: var clear failed");
     uint8_t s[8];
-    if (!code_rw(TRACK_FN, s, 8, 0) && s[0] == 0xE9) {
-        int32_t rel; memcpy(&rel, s + 1, 4);
-        if (TRACK_FN + 5 + (int64_t)rel == g_blank_cave) {
-            if (g_site_orig[0] == 0xE9) code_rw(TRACK_FN + 1, g_site_orig + 1, 4, 1);   // the other jmp's target again
-            else code_rw(TRACK_FN, g_site_orig, 8, 1);
-        }
-    }
-    uint64_t z = 0;
-    wr(BLANK_VAR, &z, 8);                     // the cave stays (it passes everything through with var = 0)
-    g_blank_on = 0;
+    if (g_site_jump[0] && !code_rw(TRACK_FN, s, 8, 0) && !memcmp(s, g_site_jump, 8) &&
+        code_rw(TRACK_FN, g_site_orig, 8, 1)) L("song line: site restore failed");
+    g_blank_pid = 0;
     L("song line: blank out");
 }
 
