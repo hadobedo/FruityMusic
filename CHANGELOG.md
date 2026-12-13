@@ -3,6 +3,7 @@
 ## 0.2.4
 
 - **The TV and controller volume and the controller delay moved to FruitBasket's App audio page!** One place for FruityMusic and every app with sound. Needs FruitBasket 0.2.8
+- Your music keeps playing when apps like Gully Bird play sounds
 
 ## 0.2.3
 

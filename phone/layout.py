@@ -178,8 +178,8 @@ app = App(name='FruityMusic', slug='fruityfish', glyph='NOTIFICATION_HEADPHONES'
           title=' ', header_style='WIDGET_HEADER_TEXT', header_color=INK, header_bg=CELL, background=lambda n: BG if n == NOW else BG,
           header_items=nav_items, footer_items=tab_bar, footer_height=TAB_H, tab_hotkey=len(TABS),
           about=ABOUT, credits=CREDITS, credits_color=GRAY, no_credits=(NOW,),
-          parents=PARENTS, version='0.2.3',
-          changes='Works with FruitBasket 0.2.3 (needs it for the station icons)',
+          parents=PARENTS, version='0.2.4',
+          changes='TV and controller volume and controller delay moved to FruitBasket\'s App audio page (needs FruitBasket 0.2.8)',
           requires=[('FruityMusic radio', 'github.com/hadobedo/FruityMusic')],   # (+ FruitBasket 0.2.0: the build adds it)
           depends=['fruityfish_radio'],   # the radio payload (repo/fruitymusic.json: ../FruityMusic). Slugs kept from 0.1: installs update in place
           description="The music player Rockstar should've made... Radio control, on foot, DualSense, Jellyfin, Plex")   # (stores keep 95 characters)
