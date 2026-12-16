@@ -37,7 +37,6 @@ TAB_GRAY = 'COLOR_GRAY_MID'
 globals().update(DARK)
 DARK_ON = True
 
-ART = 'audio_mix_the_vault'   # The Vault's wheel icon: the radio paints the current track's cover into it
 STATE = INT(2)
 V8 = range(256)
 def bit(b, on=True): return [v for v in V8 if bool(v & b) == on]
@@ -174,15 +173,20 @@ def cstep(name, ev, title, binding=None, text_=' ', vw=200, minus='\u2212', plus
     return panel('BTN_' + name, k, LP(h=pt(46) + 16), [focusable(), selectable(event(ev)), adjustable(ev)])
 
 ICON = os.environ.get('FF_ICON') or os.path.join(HERE, 'icon.png')
-app = App(name='FruityMusic', slug='fruityfish', glyph='NOTIFICATION_HEADPHONES', icon=ICON, card=True, card_art=ART, card_controls=True,
+app = App(name='FruityMusic', slug='fruityfish', glyph='NOTIFICATION_HEADPHONES', icon=ICON, card=True, card_controls=True,
           title=' ', header_style='WIDGET_HEADER_TEXT', header_color=INK, header_bg=CELL, background=lambda n: BG if n == NOW else BG,
           header_items=nav_items, footer_items=tab_bar, footer_height=TAB_H, tab_hotkey=len(TABS),
           about=ABOUT, credits=CREDITS, credits_color=GRAY, no_credits=(NOW,),
-          parents=PARENTS, version='0.2.5',
-          changes='TV and controller volume and controller delay moved to FruitBasket\'s App audio page (needs FruitBasket 0.2.8)',
+          parents=PARENTS, version='0.2.6',
+          changes='Now Playing and the home screen card show the playing song\'s album art again',
           requires=[('FruityMusic radio', 'github.com/hadobedo/FruityMusic')],   # (+ FruitBasket 0.2.0: the build adds it)
           depends=['fruityfish_radio'],   # the radio payload (repo/fruitymusic.json: ../FruityMusic). Slugs kept from 0.1: installs update in place
           description="The music player Rockstar should've made... Radio control, on foot, DualSense, Jellyfin, Plex")   # (stores keep 95 characters)
+# Now Playing's and the home screen card's art: a picture app.c replaces with the radio's cover.bc7 (the track's cover, a
+# game station's icon, the plain radio picture); the app icon until one comes. The card takes a 256 x 256 picture
+# texture as its art (framework.GLYPHS has them; App() checks card_art before the picture exists, so it's set here)
+ART = app.picture(ICON, 256, fit=True, slot='cover')
+app.card_art = ART
 
 @app.variant
 def light(on):

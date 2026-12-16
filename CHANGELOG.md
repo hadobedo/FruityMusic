@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.2.6
+
+- **Now Playing and the home screen card show the song's album art again!** They used to show The Vault's picture no matter what played. Songs without art show the plain radio picture
+
 ## 0.2.5
 
 - Should get along better with other mods that change the same part of the game as the radio. Works best with [FruitBasket 0.2.9](https://github.com/hadobedo/FruitBasket/releases/tag/v0.2.9)

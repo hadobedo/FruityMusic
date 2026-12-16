@@ -894,13 +894,14 @@ void game_icon_tick(void) {
         uint8_t a[16];
         if (!g_stn_in || (!rd(pix, a, 16) && memcmp(a, g_stn, 16))) {
             if (!g_stn_in) L("icon: station %llx's icon in (pixels %llx)", (unsigned long long)g_icon_st, (unsigned long long)pix);
-            wr(pix, g_stn, ICON_BYTES); g_stn_in = 1;
+            wr(pix, g_stn, ICON_BYTES); g_stn_in = 1; cover_publish(g_stn);
         }
         return;
     }
     if (g_stn_in) {                          // back from a station's icon: ours, or the game's own
         g_stn_in = 0;
         L("icon: ours back (pixels %llx)", (unsigned long long)pix);
+        cover_publish(g_ours_on ? g_ours : NULL);
         if (g_ours_on) wr(pix, g_ours, ICON_BYTES); else if (g_have_orig) wr(pix, g_orig, ICON_BYTES);
         return;
     }
@@ -919,6 +920,7 @@ int game_icon_due(void) {                   // the station to show changed: once
 void game_icon_set(const uint8_t *bc7) {
     g_ours_on = bc7 != NULL;
     if (bc7) memcpy(g_ours, bc7, ICON_BYTES);
+    if (!bc7 || !g_stn_in) cover_publish(bc7);   // the phone app's picture (while a station's icon is in: that one)
     uint64_t tex = vault_texture(), pix = tex ? r64(tex + 0x18) : 0;
     if (g_stn_in) return;                    // a station's icon is in: ours goes in when it leaves
     if (pix && pix == g_pix) {

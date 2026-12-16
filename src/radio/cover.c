@@ -15,6 +15,7 @@
 #include "game.h"
 #include "passthru.h"
 #include "../sources/source.h"
+#include "../config.h"
 
 #define STB_IMAGE_IMPLEMENTATION
 #define STBI_ONLY_JPEG
@@ -185,6 +186,19 @@ static int fetch(const source *src, const char *id, const char *album, uint8_t *
     return 0;
 }
 
+// The picture the phone app shows on Now Playing (phone/app.c): COVER_FILE, the same 64 KB BC7 as the icon (the tiled
+// order is picture.bc7()'s, so the app hands it to phone_picture as is). Replaced whole (a rename): the app never
+// reads half of one. NULL removes it (the app's own picture again). Called on the cover thread only.
+void cover_publish(const uint8_t *bc7) {
+    static uint8_t last[N * N]; static int have = -1;   // -1: not known (an old run's file may be there)
+    if (!bc7) { if (have) remove(COVER_FILE); have = 0; return; }
+    if (have > 0 && !memcmp(last, bc7, sizeof last)) return;
+    FILE *f = fopen(COVER_FILE ".tmp", "wb"); if (!f) return;
+    size_t n = fwrite(bc7, 1, sizeof last, f); fclose(f);
+    if (n != sizeof last || rename(COVER_FILE ".tmp", COVER_FILE)) { remove(COVER_FILE ".tmp"); return; }
+    memcpy(last, bc7, sizeof last); have = 1;
+}
+
 static uint8_t g_plain[N * N];               // the plain radio picture (BC7): no album art, a station's icon not loaded
 static void *thread(void *arg) {
     static uint8_t rgba[N * N * 4], bc7[N * N];
@@ -229,6 +243,7 @@ static void generic_radio(uint8_t *rgba) {
 int cover_start(void (*log)(const char *fmt, ...)) {
     g_log = log;
     { static uint8_t rgba[N * N * 4]; generic_radio(rgba); bc7_encode(rgba, g_plain); game_icon_fallback(g_plain); }
+    cover_publish(NULL);                                    // (an old run's picture)
     atomic_store(&g_quit, 0);
     if (pthread_create(&g_th, NULL, thread, NULL)) return -1;
     atomic_store(&g_running, 1);

@@ -1,9 +1,9 @@
 {
   "slug": "fruityfish_radio",
   "name": "FruityMusic radio",
-  "version": "0.2.5",
+  "version": "0.2.6",
   "description": "Radio on foot and on the DualSense, plus Jellyfin, Plex and local music",
-  "changes": "Game sounds no longer muffled on foot. DualSense fixes (TV bleed, crackle, drift, the pop getting in / out). Keeps playing after an update",
+  "changes": "Hands the song's album art to the phone app (Now Playing and the home screen card)",
   "kind": "payload",
   "start": "game",
   "stop": "clean",

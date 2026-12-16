@@ -385,7 +385,20 @@ static void skip_press(int dir) {
 static int g_held = -1, g_releasing; static double g_held_t;
 static int transport_ev(int ev) { return ev == EV_FF_PREV || ev == EV_FF_PLAYPAUSE || ev == EV_FF_NEXT; }
 static void held_release(void) { int ev = g_held; g_held = -1; if (ev < 0) return; g_releasing = 1; app_event(ev); g_releasing = 0; }
+// Now Playing's art: the radio's cover.bc7 (radio/cover.c cover_publish: the track's cover, a game station's icon or the
+// plain radio picture, 64 KB BC7 in the picture's order), read each second (also off screen: the home screen card shows
+// it too); phone_picture skips an unchanged one. None (no radio, an older one, the radio stopped): the built-in picture (layout.py).
+#define COVER_FILE "/data/fruitymusic/cover.bc7"
+static void cover_tick(void) {
+    static unsigned char buf[256 * 256];   // (layout.py: a 256 x 256 slot)
+    FILE *f = fopen(COVER_FILE, "rb");
+    size_t n = f ? fread(buf, 1, sizeof buf, f) : 0; int more = f && fgetc(f) != EOF;
+    if (f) fclose(f);
+    phone_picture(PIC_COVER, n == sizeof buf && !more ? buf : NULL, sizeof buf);
+}
 void app_tick(double t) {
+    static double tcover = -10;
+    if (t - tcover > (t < g_fast_until ? 0.4 : 1.0)) { tcover = t; cover_tick(); }
     if (g_held >= 0 && t - g_held_t >= HOLD_S) held_release();
     // 0.5 s; 0.2 s for 3 s after a station press (the pill's name, the art and the song follow the tune at once)
     if (t - g_tnp > (t < g_fast_until ? 0.2 : 0.5)) { g_tnp = t; now_playing(t); speaker_poll(); page_texts(); }
