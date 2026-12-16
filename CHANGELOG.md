@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.2.7
+
+- Now Playing and the home screen card show the game station's picture while you're tuned to one, even with the radio wheel open, and the right one when you switch stations. Album art shows only on FruityMusic
+
 ## 0.2.6
 
 - **Now Playing and the home screen card show the song's album art again!** They used to show The Vault's picture no matter what played. Songs without art show the plain radio picture

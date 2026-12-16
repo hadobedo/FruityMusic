@@ -863,8 +863,32 @@ static void icon_cache_tick(void) {          // ~1 s: save the wheel stations' l
         if (n == ICON_BYTES) { if (nsaved < 64) saved[nsaved++] = h; L("icon: saved station %08x's icon", h); } else remove(p);
     }
 }
+// pocket radio: g_stn holds g_icon_st's icon (live, the saved copy or the plain picture), loaded whether the radio
+// wheel is open or not (the phone shows it either way). 0: none to show.
+static int g_stn_ok;
+static int stn_load(void) {
+    int stn = g_icon_st != 0;
+    if (stn && (g_stn_of != g_icon_st || g_stn_fb)) {   // (a fallback: the station's own icon may have loaded since)
+        if (!station_icon(g_icon_st, g_stn)) { g_stn_of = g_icon_st; g_stn_fb = 0; }
+        else if (g_stn_of != g_icon_st && !icon_cache_load(r32(station_asset(g_icon_st) + AS_HASH), g_stn)) {
+            g_stn_of = g_icon_st; g_stn_fb = 1;   // (the saved copy; still try the live one)
+            L("icon: station %llx's icon from the saved copy", (unsigned long long)g_icon_st);
+        }
+        else if (g_fb_on && g_stn_of != g_icon_st) { memcpy(g_stn, g_fb, ICON_BYTES); g_stn_of = g_icon_st; g_stn_fb = 1;
+                                                     L("icon: station %llx's icon is not loaded: the plain radio picture", (unsigned long long)g_icon_st); }
+        else if (!g_fb_on) stn = 0;
+    }
+    return g_stn_ok = stn;
+}
+// The phone's picture (Now Playing, the home screen card): the station's icon while the car plays one, else our
+// cover. Not tied to what the texture shows (the wheel keeps our slot ours); cover_publish skips the same picture.
+static void icon_publish(void) {
+    cover_publish(g_stn_ok && g_icon_st && g_stn_of == g_icon_st ? g_stn : g_ours_on ? g_ours : NULL);
+}
 void game_icon_tick(void) {
     if (strchr(g_skip, 'i')) return;
+    int have = stn_load();
+    icon_publish();
     uint64_t tex = vault_texture(), pix = tex ? r64(tex + 0x18) : 0;
     if (!pix) return;
     if (pix != g_pix) {                      // first sight, or the game reloaded the texture
@@ -876,32 +900,21 @@ void game_icon_tick(void) {
         if (g_ours_on) wr(pix, g_ours, ICON_BYTES);
         return;
     }
-    // pocket radio: the car plays a game station: its icon in our texture (the phone's art), except while the radio
-    // wheel is open (there our slot shows our cover / icon, the game's own slot its icon)
-    int stn = g_icon_st && !g_wheel_seen;
+    // pocket radio: the car plays a game station: its icon in our texture, except while the radio wheel is open
+    // (there our slot shows our cover / icon, the game's own slot its icon)
+    int stn = have && !g_wheel_seen;
     icon_cache_tick();
-    if (stn && (g_stn_of != g_icon_st || g_stn_fb)) {   // (a fallback: the station's own icon may have loaded since)
-        if (!station_icon(g_icon_st, g_stn)) { g_stn_of = g_icon_st; g_stn_fb = 0; }
-        else if (g_stn_of != g_icon_st && !icon_cache_load(r32(station_asset(g_icon_st) + AS_HASH), g_stn)) {
-            g_stn_of = g_icon_st; g_stn_fb = 1;   // (the saved copy; still try the live one)
-            L("icon: station %llx's icon from the saved copy", (unsigned long long)g_icon_st);
-        }
-        else if (g_fb_on && g_stn_of != g_icon_st) { memcpy(g_stn, g_fb, ICON_BYTES); g_stn_of = g_icon_st; g_stn_fb = 1;
-                                                     L("icon: station %llx's icon is not loaded: the plain radio picture", (unsigned long long)g_icon_st); }
-        else if (!g_fb_on) stn = 0;
-    }
     if (stn) {
         uint8_t a[16];
         if (!g_stn_in || (!rd(pix, a, 16) && memcmp(a, g_stn, 16))) {
             if (!g_stn_in) L("icon: station %llx's icon in (pixels %llx)", (unsigned long long)g_icon_st, (unsigned long long)pix);
-            wr(pix, g_stn, ICON_BYTES); g_stn_in = 1; cover_publish(g_stn);
+            wr(pix, g_stn, ICON_BYTES); g_stn_in = 1;
         }
         return;
     }
     if (g_stn_in) {                          // back from a station's icon: ours, or the game's own
         g_stn_in = 0;
         L("icon: ours back (pixels %llx)", (unsigned long long)pix);
-        cover_publish(g_ours_on ? g_ours : NULL);
         if (g_ours_on) wr(pix, g_ours, ICON_BYTES); else if (g_have_orig) wr(pix, g_orig, ICON_BYTES);
         return;
     }
@@ -912,7 +925,7 @@ void game_icon_tick(void) {
 }
 void game_icon_station(uint64_t st) { g_icon_st = st; }   // 0: our cover / icon again (game_icon_tick applies it)
 int game_icon_due(void) {                   // the station to show changed: once per change (not each 0.1 s on a failed icon)
-    static uint64_t last = 1; uint64_t k = g_wheel_seen ? last : g_icon_st;
+    static uint64_t last = 1; uint64_t k = g_icon_st;   // (wheel open too: the phone follows it)
     if (k == last) return 0;
     last = k; return 1;
 }
@@ -920,7 +933,7 @@ int game_icon_due(void) {                   // the station to show changed: once
 void game_icon_set(const uint8_t *bc7) {
     g_ours_on = bc7 != NULL;
     if (bc7) memcpy(g_ours, bc7, ICON_BYTES);
-    if (!bc7 || !g_stn_in) cover_publish(bc7);   // the phone app's picture (while a station's icon is in: that one)
+    icon_publish();                          // the phone app's picture (a station's while one plays)
     uint64_t tex = vault_texture(), pix = tex ? r64(tex + 0x18) : 0;
     if (g_stn_in) return;                    // a station's icon is in: ours goes in when it leaves
     if (pix && pix == g_pix) {
