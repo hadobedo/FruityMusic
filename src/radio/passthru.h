@@ -36,4 +36,5 @@ void pt_gain(int q15);   // our PCM scaled (Q15, 32768 = as decoded) before the 
 void pt_levels(void);    // logs our / the game stations' RMS and peak since the last call
 void pt_autolevel(int on);   // our music levelled to the game stations' loudness (default on)
 double pt_autolevel_db(void);
+void pt_duck(int q15);   // extra gain on our station under dialogue (Q15)
 #endif

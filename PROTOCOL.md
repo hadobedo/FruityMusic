@@ -31,7 +31,7 @@ compatible with the GTA6-FM-jellyfin radio it replaces.
 | `artists <off> <n>` | `<total>`, then `r<artist>\t<name>\t<n albums · n tracks>` lines |
 | `album <album> <off> <n>` | `<total>`, then `t<k> <track> <secs>\t<title>\t<no · artist>` lines (k: its place in the album) |
 | `srcctl plex forget` | `ok`: drops the Plex server and token (the library reloads) |
-| `spk` | `foot <0\|1> out <tv\|pad\|both> padcar <0\|1\|2> vol <0..100> sync <ms> svc <0\|1> carlead <ms> pocket <0\|1> mode <0\|1\|2> radio <-1\|0\|1> veh <0\|1> media <-1..10> split <0\|1> mf <n> mc <n> overall <-1..10> pad <0..10> psvc <0\|1>`: speaker settings; mode 0 game radio only, 1 on foot, 2 the car's copy to the controller. `media` / `overall`: the game's levels (-1 unknown); `mf` / `mc`: the on-foot / vehicle levels; `pad`: the controller level; `psvc` 1: the service can set it (v7) |
+| `spk` | `foot <0\|1> out <tv\|pad\|both> padcar <0\|1\|2> vol <0..100> sync <ms> svc <0\|1> carlead <ms> pocket <0\|1> mode <0\|1\|2> radio <-1\|0\|1> veh <0\|1> media <-1..10> split <0\|1> mf <n> mc <n> overall <-1..10> pad <0..10> psvc <0\|1> muffle <0\|1> car <0\|1> live <0\|1>`: speaker settings; mode 0 game radio only, 1 on foot, 2 the car's copy to the controller. `media` / `overall`: the game's levels (-1 unknown); `mf` / `mc`: the on-foot / vehicle levels; `pad`: the controller level; `psvc` 1: the service can set it (v7) |
 | `gs` | the game station playing: `<elapsed ms> <length ms> <station>\t<title>\t<artist>`, `S <station>` (stopped with `radiostop`), or `-` |
 | `diag` | free-form multi-line text for people (not parsed by the phone app) |
 
@@ -56,6 +56,7 @@ compatible with the GTA6-FM-jellyfin radio it replaces.
 | `enqueue <i>` | add track i to the queue (max 64), with a notification |
 | `shuffle` | toggle shuffle, reshuffle (the playing track stays), save `shuffle=` to radio.txt |
 | `pause` / `resume` | pause: our queue is held and the on-foot radio goes off. On a game station they act as `radiostop` / `radioplay`. The radio starts paused and plays when the game's radio is tuned to our station |
+| `live on\|off` / `live reset` | live radio (saved as `live=`): the station is always on air, see below. `reset`: its clock back to everyone's (undoes the shift skips made) |
 | `radiostop` / `radioplay` | turn the game station off (on foot or the vehicle's) / on again |
 | `overall <0..10>` | the game's Overall level (the TV) |
 | `padvol <0..10>` | the controller's own level (speaker service v7, loaded with no game running) |
@@ -93,11 +94,25 @@ command is accepted over UDP only.
 | `plex.txt` | `url=`, `token=`, `client=` (this console's Plex client id), `server=`, `section=` (one library by name or key), `limit=` |
 | `music/` | local files (MP3, FLAC, WAV, Ogg), any depth. Also read: `/mnt/usb0..7/music/`, `/mnt/usb0..7/radio/`, `/data/gta6-fm/` (top folder only) |
 | `radio.txt` | `sources=` (enabled sources in library order, default `jellyfin,plex,local`), `shuffle=`, `track_notify=`, `station=vault\|tuned`, `split_volume=`, `media_foot=`, `media_car=`, `pad_volume=`, `auto_level=`, `our_gain_db=` (template written if missing; old keys tolerated) |
+| `resume.txt` | `<pid> <time> <playing 0\|1> <seconds>` then the track's key: where the song was, written every 5 s while it changes and at stop. The next start goes on from there (any game); it also plays at once if it was playing in the same game less than 2 minutes ago (an update). Not used with live radio |
+| `live.txt` | live radio: the clock shift (ms), then the song it last started: when its slot began (ms since 2026-01-01 UTC, not shifted) and its key. At start and when the library or shuffle changes, the clock is moved so that song keeps its slot |
 | `radio.log` | log, truncated at start. Jellyfin credentials are omitted |
 | `nowplaying.txt` | the current `artist - title`, cut to 30 bytes |
 | `cmd.txt` | command file fallback (see above) |
 | sources page | `http://127.0.0.1:9114/` (loopback only): a card per source. `GET /src` = the `src` reply; `POST /toggle` (`id=`, `on=`); `POST /login` (Jellyfin `url=`, `user=`, `pass=`); `POST /plex/login` (`url=`, `token=`); `POST /plex/pin\|poll\|forget` = the `srcctl plex` replies; `POST /rescan`; `GET /status` = `wait` or the last sign-in's result. Opened in the PS5 browser by the phone app |
-| `vault_icon.bin` | the game's own wheel icon (64 KB BC7), saved the first time, restored on `stop` |
+
+## Live radio (`live=1`)
+
+The station is always on air, like the game's own. The schedule is rounds of the whole library back to back from
+2026-01-01 00:00 UTC; each round in its own order (shuffle on: a hash of each track's source and key with the round
+number, so it doesn't depend on the order a server lists tracks in; shuffle off: library order). Each track lasts what
+the library says (Jellyfin `RunTimeTicks`, Plex `duration`, local files from their headers; unknown: 4 minutes).
+Tuning to the station, Play, getting heard again (another station, radio off) and every start work out the song on
+now and join it part-way through. While you listen, songs are never cut: when one ends, or on R2 / L2, the next /
+previous one starts from the top and the clock shift (`live.txt`) moves by the difference, so the station goes on from
+what you heard. A picked track or the queue plays in between; then the station goes on with what's on air then, from
+the top. Tracks added or removed (or a server not reached at start) change the round's length and order: the clock is moved so
+the song last started keeps its place, and the station goes on from there.
 
 Set `headphone_muffle=1` in `radio.txt` to keep the game's muffling while your music plays with in-game headphones equipped. The default is `0`.
 

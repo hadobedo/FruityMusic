@@ -21,6 +21,7 @@
 #include <ps5/kernel.h>
 #include "../config.h"
 #include "passthru.h"
+#include "rumble.h"
 #include "game.h"
 #include "pcm_history.h"
 
@@ -122,7 +123,7 @@ long pt_take(int16_t *out, long frames) {
     long r = atomic_load(&g_rd), have = atomic_load(&g_wr) - r, n = frames < have ? frames : have;
     for (long i = 0; i < n; i++) { long k = (r + i) % QCAP; out[2 * i] = g_q[2 * k]; out[2 * i + 1] = g_q[2 * k + 1]; }
     atomic_store(&g_rd, r + n);
-    if (n > 0) lv_add(0, out, 2 * n);   // (as decoded: the speaker service sets its own volume)
+    if (n > 0) { lv_add(0, out, 2 * n); rumble_feed(1, out, n); }   // (as decoded: the speaker service sets its own volume)
     pthread_mutex_unlock(&g_qm);
     return n;
 }
@@ -150,8 +151,10 @@ long pt_tee_take(int16_t *out, long frames) {
 // Levels (diagnostics: our music vs the game's stations as the game is given them): RMS and peak per 20 s, logged by
 // pt_levels(). Our gain (pt_gain, Q15: 32768 = as decoded) scales our PCM before the game gets it.
 static double g_lv_ss[2]; static long g_lv_n[2]; static int g_lv_pk[2];
-static atomic_int g_gain = 32768;
+static atomic_int g_gain = 32768, g_duckq = 32768;
 void pt_gain(int q15) { atomic_store(&g_gain, q15 < 0 ? 0 : q15 > 32768 ? 32768 : q15); }
+// under dialogue: our station's music goes to the game this much lower, on top of the game's own duck (set by spk)
+void pt_duck(int q15) { atomic_store(&g_duckq, q15 < 0 ? 0 : q15 > 32768 ? 32768 : q15); }
 static void lv_add(int k, const int16_t *o, long n2) {
     for (long i = 0; i < n2; i++) { int v = o[i]; g_lv_ss[k] += (double)v * v; if (v < 0) v = -v; if (v > g_lv_pk[k]) g_lv_pk[k] = v; }
     g_lv_n[k] += n2;
@@ -183,12 +186,12 @@ static void pop(uint8_t *out, uint32_t n) {
     if (atomic_exchange(&g_flush, 0)) atomic_store(&g_rd, atomic_load(&g_wr));
     long r = atomic_load(&g_rd), have = atomic_load(&g_wr) - r, fr = n / 4;
     g_fed += fr < have ? fr : have; g_under += fr > have ? fr - have : 0;
-    int16_t *o = (int16_t *)out; int g = atomic_load(&g_gain);
+    int16_t *o = (int16_t *)out; int g = (int)((long)atomic_load(&g_gain) * atomic_load(&g_duckq) >> 15);
     for (long i = 0; i < fr; i++) {
         if (i < have) { long k = (r + i) % QCAP; o[2 * i] = (int16_t)(g_q[2 * k] * g >> 15); o[2 * i + 1] = (int16_t)(g_q[2 * k + 1] * g >> 15); }
         else o[2 * i] = o[2 * i + 1] = 0;
     }
-    if (have > 0) lv_add(0, o, 2 * (fr < have ? fr : have));
+    if (have > 0) { lv_add(0, o, 2 * (fr < have ? fr : have)); rumble_feed(0, o, fr < have ? fr : have); }
     atomic_store(&g_rd, r + (fr < have ? fr : have));
     pthread_mutex_unlock(&g_qm);
 }
@@ -623,7 +626,10 @@ static void *thread(void *arg) {
                 uint64_t cur = rq(robj + 0xF68);
                 if (on != atomic_load(&g_on) && g_log) g_log("passthru: radio %s, tuned 0x%lx", on ? "on" : "off", (unsigned long)cur);
                 atomic_store(&g_on, on);
-                uint8_t iv = 0; rd(robj + 0x1007, &iv, 1);   // (game fact: bit 0 = the player is in the radio object's vehicle)
+                // in a vehicle, any seat (game facts, game.c in_vehicle: +0x1007 bit 0 is the driver only; +0x1006 any
+                // seat; [0xE0EBCE0] the player's current vehicle)
+                uint8_t f2[2] = {0}; rd(robj + 0x1006, f2, 2);
+                uint8_t iv = (f2[1] & 1) || (f2[0] & 1) || rq(0xE0EBCE0ull) != 0;
                 if ((iv & 1) != atomic_load(&g_inveh) && g_log) g_log("passthru: %s", iv & 1 ? "in a vehicle" : "on foot");
                 atomic_store(&g_inveh, iv & 1);
                 uint64_t only = atomic_load(&g_only);

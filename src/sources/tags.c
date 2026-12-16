@@ -226,6 +226,36 @@ static void ogg_meta(const char *path, tag_info *t) {
     stb_vorbis_close(v);
 }
 
+// An MP3's length without TLEN (most files): the first frame's Xing / Info / VBRI frame count, else constant bit rate
+// from the file size. Live radio needs every track's length (its schedule adds them up).
+static int mp3_secs(FILE *f, long at) {
+    static const short br1[16] = { 0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 0 },     // MPEG-1 layer III
+                       br2[16] = { 0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160, 0 },         // MPEG-2 / 2.5 layer III
+                       brl2[16] = { 0, 32, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 384, 0 };   // MPEG-1 layer II
+    static const int sr[3] = { 44100, 48000, 32000 };
+    uint8_t b[4096];
+    if (fseek(f, at, SEEK_SET)) return 0;
+    size_t n = fread(b, 1, sizeof b, f);
+    for (size_t i = 0; i + 4 <= n; i++) {
+        if (b[i] != 0xff || (b[i + 1] & 0xe0) != 0xe0) continue;
+        int ver = b[i + 1] >> 3 & 3, layer = b[i + 1] >> 1 & 3, bri = b[i + 2] >> 4, sri = b[i + 2] >> 2 & 3, mono = (b[i + 3] >> 6) == 3;
+        if (ver == 1 || layer == 0 || bri == 0 || bri == 15 || sri == 3) continue;   // (reserved: not a frame header)
+        int v1 = ver == 3, rate = sr[sri] >> (v1 ? 0 : ver == 2 ? 1 : 2);
+        int kbps = layer == 1 ? (v1 ? br1 : br2)[bri] : layer == 2 && v1 ? brl2[bri] : 0;
+        int spf = layer == 1 ? (v1 ? 1152 : 576) : layer == 2 ? 1152 : 384;
+        size_t x = i + 4 + (layer == 1 ? (v1 ? (mono ? 17 : 32) : (mono ? 9 : 17)) : 0);
+        if (layer == 1 && x + 12 <= n && (!memcmp(b + x, "Xing", 4) || !memcmp(b + x, "Info", 4)) && (b[x + 7] & 1))
+            return (int)((unsigned long long)be32(b + x + 8) * (unsigned)spf / (unsigned)rate);
+        if (i + 36 + 18 <= n && !memcmp(b + i + 36, "VBRI", 4)) return (int)((unsigned long long)be32(b + i + 36 + 14) * (unsigned)spf / (unsigned)rate);
+        if (!kbps || fseek(f, 0, SEEK_END)) return 0;
+        long end = ftell(f), len = end - at - (long)i;
+        uint8_t tg[3];
+        if (end >= 128 && !fseek(f, end - 128, SEEK_SET) && fread(tg, 1, 3, f) == 3 && !memcmp(tg, "TAG", 3)) len -= 128;
+        return len > 0 ? (int)(len / 125 / kbps) : 0;   // bytes * 8 / (kbps * 1000)
+    }
+    return 0;
+}
+
 void tags_read(const char *path, tag_info *t) {
     memset(t, 0, sizeof *t);
     int kind = dec_kind(path);
@@ -236,6 +266,7 @@ void tags_read(const char *path, tag_info *t) {
     long skip = id3v2(f, t, NULL, NULL);
     if (kind == DEC_FLAC) flac_meta(f, skip, t, NULL, NULL);
     else if (kind == DEC_MP3 && (!t->title[0] || !t->artist[0])) id3v1(f, t);
+    if (kind == DEC_MP3 && !t->secs) t->secs = mp3_secs(f, skip);
     fclose(f);
 }
 

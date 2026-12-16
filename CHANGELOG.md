@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.3.0
+
+- **FruityMusic now has its own spot on the radio wheel!** It no longer takes over The Vault
+- Other stations keep their song titles and artists when you switch away from FruityMusic
+- Your music should pick up where you left off after an update or a game restart
+- MP3s without a length tag now show their duration
+
 ## 0.2.8
 
 - The Radio tab now shows the song and artist under the station you’re listening to

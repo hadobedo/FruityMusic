@@ -6,9 +6,9 @@ Game: GTA VI PPSA38500 v01.002.001. Game facts and their evidence: [NOTES.md](NO
 ## How it works
 
 - The server transcodes each track to 48 kHz stereo PCM (WAV). FruityMusic writes that PCM into the decoded-audio
-  ring of a station the game really streams (The Vault, unhidden on the wheel). The game does the rest: speakers,
+  ring of a separate FruityMusic station on the wheel. The game does the rest: speakers,
   position, muffling, volume.
-- Data writes, plus one 32-byte code cave that blanks the station's own song line (removed on `stop`).
+- The station library comes from the pinned FruitBasket SDK.
 - Controlled by the FruitBasket phone app over UDP 9112. On the wheel, with the station tuned or highlighted:
   R2 / L2 skip, L3 toggles shuffle. No overlay or menu.
 - The wheel label shows FruityMusic, title, artist and the controls, and updates while the wheel is open. Album art

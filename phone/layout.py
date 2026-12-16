@@ -18,9 +18,9 @@ Values (app.c):
   Settings: TEXT(2) the sources, TEXT(5) on foot's output"""
 import os, sys
 HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)   # local author.py when the SDK checker loads this layout
 sys.path.insert(0, os.path.join(os.environ.get('FRUITBASKET') or os.path.join(HERE, '../FruitBasket'), 'sdk/layout'))   # the SDK
 from phonekit import App
-import phonekit.app as phonekit_app
 from phonekit.app import text_w
 from phonekit.ui import *
 import phonekit.ui as ui
@@ -177,9 +177,9 @@ app = App(name='FruityMusic', slug='fruityfish', glyph='NOTIFICATION_HEADPHONES'
           title=' ', header_style='WIDGET_HEADER_TEXT', header_color=INK, header_bg=CELL, background=lambda n: BG if n == NOW else BG,
           header_items=nav_items, footer_items=tab_bar, footer_height=TAB_H, tab_hotkey=len(TABS),
           about=ABOUT, credits=CREDITS, credits_color=GRAY, no_credits=(NOW,),
-          parents=PARENTS, version='0.2.8',
-          changes='The Radio tab shows the current song and artist. Fixed the wrong song showing when switching stations',
-          requires=[('FruityMusic radio', 'github.com/hadobedo/FruityMusic')],   # (+ FruitBasket 0.2.0: the build adds it)
+          parents=PARENTS, version='0.3.0',
+          changes='FruityMusic gets its own spot on the radio wheel. Update the radio too',
+          requires=[('FruityMusic radio', 'github.com/hadobedo/FruityMusic')],
           depends=['fruityfish_radio'],   # the radio payload (repo/fruitymusic.json: ../FruityMusic). Slugs kept from 0.1: installs update in place
           description="The music player Rockstar should've made... Radio control, on foot, DualSense, Jellyfin, Plex")   # (stores keep 95 characters)
 # Now Playing's and the home screen card's art: a picture app.c replaces with the radio's cover.bc7 (the track's cover, a
@@ -394,5 +394,4 @@ def sources():
                                             'folder on a USB drive. PS button to come back.')], LP(), padding=0)
 
 if __name__ == '__main__':
-    phonekit_app.FB_VERSION = '0.2.0'  # app.json's minimum, independent of the SDK used to build
     app.main()

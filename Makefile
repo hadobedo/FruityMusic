@@ -24,11 +24,14 @@ SRCS    := src/main.c \
            src/jellyfin/jf.c src/jellyfin/json.c src/jellyfin/jf_pcm.c \
            src/sources/sources.c src/sources/jellyfin.c src/sources/plex.c src/sources/local.c \
            src/sources/decode.c src/sources/tags.c src/sources/httpio.c \
-           src/radio/passthru.c src/radio/game.c src/radio/cover.c src/radio/kwrap.c \
+           src/radio/passthru.c src/radio/game.c src/radio/cover.c src/radio/kwrap.c src/radio/rumble.c \
            src/spk/spk.c src/spk/inject.c src/spk/blob.S
+# our station on the radio wheel: the SDK's station library (shared with other FruitBasket apps' stations)
+include $(FRUITBASKET)/sdk/station.mk
+SRCS    += $(FB_STATION_SRC)
 # the speaker service: its own payload ELF, run inside SceShellUI (src/spk/service.c), linked in by blob.S
 SPK_ELF := build/spk_service.elf
-HDRS    := $(wildcard src/*.h src/*/*.h) $(FRUITBASKET)/sdk/runtime/fbcode.h $(FRUITBASKET)/sdk/runtime/proto.h
+HDRS    := $(wildcard src/*.h src/*/*.h) $(FRUITBASKET)/sdk/runtime/fbcode.h $(FRUITBASKET)/sdk/runtime/proto.h $(FRUITBASKET)/sdk/runtime/fbstation.h
 # every kernel_* call goes through kwrap.c's mutex (the SDK's kernel r/w primitive is not thread-safe)
 WRAP    := -Wl,--wrap=kernel_copyin,--wrap=kernel_copyout,--wrap=kernel_proc_copyin,--wrap=kernel_proc_copyout,--wrap=kernel_getlong,--wrap=kernel_get_proc,--wrap=kernel_get_vmem_protection,--wrap=kernel_set_vmem_protection
 LIBS    := -lSceNet -lSceSsl -lSceHttp -lkernel_sys -lpthread -lkernel

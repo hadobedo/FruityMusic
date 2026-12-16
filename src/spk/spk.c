@@ -1,3 +1,4 @@
+#include <math.h>
 // spk.c - FruityFish's side of the speaker service (service.c, run inside SceShellUI).
 // Copyright (C) 2026 hadobedo. GPL-3.0-or-later (see LICENSE).
 //
@@ -200,7 +201,8 @@ static void *thread(void *arg) {
         // station plays that one (ours waits). Tuned to ours but its stream not up yet: stay here till it is
         // (held: getting out with a game station on, the game turns the radio off before the station is carried to the
         // on-foot radio; ours must not start in that gap: a blip of our song between the station and the station)
-        int foot = atomic_load(&g_foot) && !paused && !in_car && !(pt_radio_on() && !ours) && !atomic_load(&g_hold);
+        // (in a vehicle with its radio off: silent, as the game's stations are; not the on-foot copy)
+        int foot = atomic_load(&g_foot) && !paused && !in_car && !pt_in_vehicle() && !(pt_radio_on() && !ours) && !atomic_load(&g_hold);
         {   // just got in / out: the game switches radios (the one you get to can be off for a moment) and the main loop
             // sets the hold within 50 ms: ours doesn't start in that time unless it already plays here
             static int lv = -1; static double vt; struct timespec t2; clock_gettime(CLOCK_MONOTONIC, &t2);
@@ -248,6 +250,27 @@ static void *thread(void *arg) {
             if (msg(SPK_VOL, vol, NULL)) { drop(); continue; }
             last_msg = now;
         }
+        // Both service routes take PCM before the game's category gain. Apply it at the output ports so
+        // it also reaches audio already buffered by the service. The game's decoder feed stays upstream.
+        if (now - duck_poll >= 0.01) {
+            duck_poll = now;
+            if (!game_radio_duck(&duck)) {
+                duck_seen = now;
+                int active = duck < 0.99f;
+                if (active != duck_active) L("spk: radio duck %.3f", duck);
+                duck_active = active;
+            } else if (now - duck_seen >= 0.25) { duck = 1.0f; duck_active = 0; }
+            pt_duck((int)(duck * duck * 32768));   // our station on the TV: two more times the game's duck (about -18 dB in all)
+            {   // diagnostics: what the duck reads (a change of 1 dB or of the reason; at most 400 lines)
+                static int lines, lwhy = -9; static float ldb = 999, lmed = -9;
+                int why; float db, med; game_radio_duck_info(&why, &db, &med);
+                if (lines < 400 && (why != lwhy || fabsf(db - ldb) >= 1.0f || fabsf(med - lmed) >= 0.05f)) {
+                    lines++; lwhy = why; ldb = db; lmed = med;
+                    L("spk: duck read: %s, dialogue duck %.1f dB, Media gain %.3f -> gain %.3f",
+                      why == 0 ? "ok" : why == 1 ? "no category" : why == 2 ? "no dB" : why == 3 ? "bad Media gain" : "no Media patch", db, med, duck);
+                }
+            }
+        }
         if (!route) {
             pt_divert(0);
             if (g_fd >= 0 && g_route != 0) { if (msg(SPK_ROUTE, 0, NULL)) drop(); else g_route = 0; }
@@ -261,20 +284,12 @@ static void *thread(void *arg) {
         // skip / an output setting: drop the service's ~1 s too (faded out first: the route may change right after)
         if (atomic_exchange(&g_flush, 0)) { primed = 0; if (soft_stop(1) || msg(SPK_FLUSH, 0, NULL)) { drop(); continue; } }
         if (route != g_route) { if (msg(SPK_ROUTE, (uint32_t)route, NULL)) { drop(); continue; } g_route = route; }
-        // Both service routes take PCM before the game's category gain. Apply it at the output ports so
-        // it also reaches audio already buffered by the service. The game's decoder feed stays upstream.
-        if (now - duck_poll >= 0.01) {
-            duck_poll = now;
-            if (!game_radio_duck(&duck)) {
-                duck_seen = now;
-                int active = duck < 0.99f;
-                if (active != duck_active) L("spk: radio duck %.3f", duck);
-                duck_active = active;
-            } else if (now - duck_seen >= 0.25) { duck = 1.0f; duck_active = 0; }
-        }
-        int vol = (int)((atomic_load(&g_vol) * 32768 / 100) * duck);
+        // the game ducks the TV radio about 6 dB under dialogue; music right in your hands (or our on-foot music) needs
+        // more than that to let the voices through: three times as deep (about -18 dB)
+        float dk = car && ours ? duck : duck * duck * duck;   // (the car copy of ours is taken after pt_duck: one more)
+        int vol = (int)((atomic_load(&g_vol) * 32768 / 100) * dk);
         if (vol != g_sent_vol) { if (msg(SPK_VOL, (uint32_t)vol, NULL)) { drop(); continue; } g_sent_vol = vol; }
-        int pv = atomic_load(&g_padvol); pv = pv < 0 ? vol : (int)((pv * 32768 / 100) * duck);
+        int pv = atomic_load(&g_padvol); pv = pv < 0 ? vol : (int)((pv * 32768 / 100) * dk);
         if (g_svc >= 7 && pv != g_sent_padvol) { if (msg(SPK_PADVOL, (uint32_t)pv, NULL)) { drop(); continue; } g_sent_padvol = pv; }
         int sync = atomic_load(&g_sync);
         if (car) { int d = atomic_load(&g_carlead) + (ours ? atomic_load(&g_ourlead) : 0) - sync - (COPY_PRIME - 1536) / 48; sync = d < 0 ? 0 : d > 500 ? -500 : -d; }   // account for the buffer in the user's delay

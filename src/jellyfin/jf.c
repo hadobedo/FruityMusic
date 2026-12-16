@@ -17,6 +17,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
+#include <time.h>
 #include <unistd.h>
 #include "jf.h"
 #include "json.h"
@@ -350,6 +351,11 @@ void jf_audio_wav_url(const char *id, int rate, int start_s, char *out, size_t n
     int k = snprintf(out, n, "%s/Audio/%s/stream.wav?static=false&container=wav&audioCodec=pcm_s16le"
                      "&audioSampleRate=%d&audioChannels=2&maxAudioChannels=2&deviceId=%s-ps5",
                      base, id, rate, APP_NAME);
+    // playSessionId: new for every open. The server names its transcode after the item, the device and the play
+    // session (not the start time), and while that transcode is still around it serves its file from the top again:
+    // a song opened again in the middle (a resume, a dropped stream, live radio) started over from 0
+    static unsigned seq;
+    if (k > 0 && (size_t)k < n) k += snprintf(out + k, n - (size_t)k, "&playSessionId=fm%lx%x", (unsigned long)time(NULL), __atomic_add_fetch(&seq, 1, __ATOMIC_RELAXED));
     if (start_s > 0 && k > 0 && (size_t)k < n) snprintf(out + k, n - (size_t)k, "&startTimeTicks=%lld", start_s * 10000000LL);
 }
 void jf_image_url(const char *id, int size, char *out, size_t n) {

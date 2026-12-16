@@ -1,6 +1,7 @@
 // cover.c - album art on the radio wheel: for each track, get its picture (else its album's) from its source
-// (sources/: a server, or a file next to the music), make it 256x256, encode it as BC7 and put it in The Vault's icon texture (game_icon_set). Runs in its own
-// thread so the audio never waits. (From GTA6-FM-jellyfin's cover.c, same author.)
+// (sources/: a server, or a file next to the music), make it 256x256 and encode it as BC7 for main.c, which puts it on our
+// station (fb_station_icon: the station library's calls stay on main's thread). Runs in its own thread so the audio
+// never waits. (From GTA6-FM-jellyfin's cover.c, same author.)
 // Copyright (C) 2026 hadobedo. GPL-3.0-or-later (see LICENSE).
 #include <pthread.h>
 #include <stdatomic.h>
@@ -12,8 +13,6 @@
 #include <unistd.h>
 
 #include "cover.h"
-#include "game.h"
-#include "passthru.h"
 #include "../sources/source.h"
 #include "../config.h"
 
@@ -186,9 +185,10 @@ static int fetch(const source *src, const char *id, const char *album, uint8_t *
     return 0;
 }
 
-// The picture the phone app shows on Now Playing (phone/app.c): COVER_FILE, the same 64 KB BC7 as the icon (the tiled
-// order is picture.bc7()'s, so the app hands it to phone_picture as is). Replaced whole (a rename): the app never
-// reads half of one. NULL removes it (the app's own picture again). Called on the cover thread only.
+static uint8_t g_plain[N * N];               // the plain radio picture (BC7): no album art, a station's icon not loaded
+// The picture the phone app shows (phone/app.c: Now Playing and the home screen card): COVER_FILE, the same 64 KB BC7
+// (picture.bc7()'s tiled order), replaced whole (a rename). NULL removes it. The main thread only (main.c art_tick,
+// cover_start / cover_stop): it follows the station picture, album art or a game station's.
 void cover_publish(const uint8_t *bc7) {
     static uint8_t last[N * N]; static int have = -1;   // -1: not known (an old run's file may be there)
     if (!bc7) { if (have) remove(COVER_FILE); have = 0; return; }
@@ -198,11 +198,20 @@ void cover_publish(const uint8_t *bc7) {
     if (n != sizeof last || rename(COVER_FILE ".tmp", COVER_FILE)) { remove(COVER_FILE ".tmp"); return; }
     memcpy(last, bc7, sizeof last); have = 1;
 }
-
-static uint8_t g_plain[N * N];               // the plain radio picture (BC7): no album art, a station's icon not loaded
+static uint8_t g_pic[N * N]; static int g_pic_seq, g_pic_taken;   // the picture for main.c (under g_mx), new while seq != taken
+static void pic_put(const uint8_t *bc7) {
+    pthread_mutex_lock(&g_mx); memcpy(g_pic, bc7, sizeof g_pic); g_pic_seq++; pthread_mutex_unlock(&g_mx);
+}
+int cover_take(unsigned char *bc7) {
+    pthread_mutex_lock(&g_mx);
+    int r = g_pic_seq != g_pic_taken;
+    if (r) { memcpy(bc7, g_pic, sizeof g_pic); g_pic_taken = g_pic_seq; }
+    pthread_mutex_unlock(&g_mx);
+    return r;
+}
+const unsigned char *cover_plain(void) { return g_plain; }
 static void *thread(void *arg) {
     static uint8_t rgba[N * N * 4], bc7[N * N];
-    int tick = 0;
     while (!atomic_load(&g_quit)) {
         static char id[KEYN], album[KEYN]; const source *src; int seq;
         pthread_mutex_lock(&g_mx);
@@ -212,10 +221,9 @@ static void *thread(void *arg) {
             g_done_seq = seq;
             int r = fetch(src, id, album, rgba);
             if (seq != g_seq) continue;                     // already skipped to another track
-            if (r == 0) { bc7_encode(rgba, bc7); game_icon_set(bc7); if (g_log) g_log("cover: album art on the wheel icon"); }
-            else { game_icon_set(g_plain); if (g_log) g_log("cover: none for this track (%d): the plain radio picture", r); }
+            if (r == 0) { bc7_encode(rgba, bc7); pic_put(bc7); if (g_log) g_log("cover: album art ready"); }
+            else { pic_put(g_plain); if (g_log) g_log("cover: none for this track (%d): the plain radio picture", r); }
         }
-        if (++tick >= 10 || game_icon_due()) { tick = 0; if (!pt_game_paused()) game_icon_tick(); }   // (no texture writes while the game is paused)
         usleep(100000);
     }
     return arg;
@@ -242,8 +250,8 @@ static void generic_radio(uint8_t *rgba) {
 
 int cover_start(void (*log)(const char *fmt, ...)) {
     g_log = log;
-    { static uint8_t rgba[N * N * 4]; generic_radio(rgba); bc7_encode(rgba, g_plain); game_icon_fallback(g_plain); }
-    cover_publish(NULL);                                    // (an old run's picture)
+    { static uint8_t rgba[N * N * 4]; generic_radio(rgba); bc7_encode(rgba, g_plain); }
+    cover_publish(NULL);   // (an old run's picture)
     atomic_store(&g_quit, 0);
     if (pthread_create(&g_th, NULL, thread, NULL)) return -1;
     atomic_store(&g_running, 1);
@@ -262,5 +270,5 @@ void cover_stop(void) {
     atomic_store(&g_quit, 1);
     pthread_join(g_th, NULL);
     atomic_store(&g_running, 0);
-    game_icon_set(NULL);                                    // the game's own icon back
+    cover_publish(NULL);   // the phone app's own picture again
 }

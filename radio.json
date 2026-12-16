@@ -1,9 +1,9 @@
 {
   "slug": "fruityfish_radio",
   "name": "FruityMusic radio",
-  "version": "0.2.8",
+  "version": "0.3.0",
   "description": "Radio on foot and on the DualSense, plus Jellyfin, Plex and local music",
-  "changes": "Includes the phone update for in-game station titles and artists",
+  "changes": "FruityMusic gets its own spot on the radio wheel without taking over The Vault",
   "kind": "payload",
   "start": "game",
   "stop": "clean",

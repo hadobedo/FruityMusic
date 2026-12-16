@@ -26,6 +26,10 @@
 #include "radio/cover.h"
 #include "radio/game.h"
 #include "radio/passthru.h"
+#include "radio/rumble.h"
+
+static int g_rumble = 1, g_rumble_str = 60, g_rumble_lead[2] = { 150, 250 };   // bass rumble (radio.txt rumble=, rumble_strength=)
+#include "fbstation.h"
 #include "spk/proto.h"
 #include "spk/spk.h"
 
@@ -71,6 +75,7 @@ static int g_pocket;   // the phone shows the game station the car plays (pocket
 static int g_foot = 1, g_foot_out = SPK_TV, g_pad_car, g_foot_vol = 60, g_sync_ms, g_car_lead = -30, g_our_lead = 0;   // the speaker service (spk/)
 static int g_headphone_muffle;
 static int g_car = 1;   // Settings "In a vehicle": Off (0) pauses the music and turns the vehicle's radio off when you get in
+static int g_live;      // live=1: live radio, what plays is worked out from the clock (below: "live radio")
 // car_lead_ms / our_lead_ms: measured by ear in the car (controller vs the car radio): all stations / ours on top
 // Its volume follows the game's Media level (Settings > Audio: the radio everywhere) times Overall; foot_volume is a
 // trim on top (60: the game's radio plays our PCM quieter than full scale, so 10 here sounds like the car radio).
@@ -131,7 +136,7 @@ static void load_settings(void) {
                   "shuffle=1\n"
                   "# track_notify=1: a notification for every song\n"
                   "track_notify=0\n"
-                  "# station=vault: " APP_NAME " is its own station on the wheel (The Vault's slot); tuned: plays over any station\n"
+                  "# station=vault: " APP_NAME " is its own station on the wheel; tuned: plays over any station\n"
                   "station=vault\n"
                   "# foot=1: keep playing on foot (without the game's headphones), through foot_out: tv, pad (the controller\n"
                   "# speaker) or both. pad_car=1: the controller speaker also plays in the car, 2: only it (the TV silent). foot_volume: 0..100\n"
@@ -139,7 +144,9 @@ static void load_settings(void) {
                   "headphone_muffle=0\n"
                   "# the TV and controller volume and the controller delay: FruitBasket > Credits & Settings > App audio\n"
                   "# car=0: in a vehicle the music pauses and the vehicle's radio goes off (foot=0: the same on foot)\n"
-                  "foot=1\ncar=1\nfoot_out=tv\npad_car=0\nfoot_volume=60\npocket=1\n", f);
+                  "foot=1\ncar=1\nfoot_out=tv\npad_car=0\nfoot_volume=60\npocket=1\n"
+                  "# live=1: live radio: the station is always on air, tuning in joins the song that's on now part-way through\n"
+                  "live=0\n", f);
             fclose(f);
         }
         return;
@@ -152,17 +159,20 @@ static void load_settings(void) {
         else if (!strncmp(l, "track_notify=", 13)) g_track_notify = atoi(l + 13) != 0;
         else if (!strncmp(l, "attach_after=", 13)) g_attach_after = atoi(l + 13);
         else if (!strncmp(l, "sources=", 8)) { snprintf(g_srcs, sizeof g_srcs, "%s", l + 8); g_srcs[strcspn(g_srcs, " \r\n")] = 0; }
-        else if (!strncmp(l, "station_hash=", 13)) { uint32_t h = (uint32_t)strtoul(l + 13, NULL, 16); if (h) g_donor = h; }
         else if (!strncmp(l, "skip=", 5)) { snprintf(g_skip, sizeof g_skip, "%.7s", l + 5); g_skip[strcspn(g_skip, "\r\n")] = 0; }
         else if (!strncmp(l, "station=", 8)) g_station_mode = strncmp(l + 8, "tuned", 5) != 0;
         else if (!strncmp(l, "foot=", 5)) g_foot = atoi(l + 5) != 0;
         else if (!strncmp(l, "car=", 4)) g_car = atoi(l + 4) != 0;
+        else if (!strncmp(l, "live=", 5)) g_live = atoi(l + 5) != 0;
         else if (!strncmp(l, "headphone_muffle=", 17)) g_headphone_muffle = atoi(l + 17) != 0;
         else if (!strncmp(l, "foot_out=", 9)) g_foot_out = out_of(l + 9);
         else if (!strncmp(l, "pad_car=", 8)) { g_pad_car = atoi(l + 8); if (g_pad_car < 0 || g_pad_car > 2) g_pad_car = 1; }
         else if (!strncmp(l, "pocket=", 7)) { g_pocket = atoi(l + 7) != 0; has_pocket = 1; }
         else if (!strncmp(l, "car_lead_ms=", 12)) g_car_lead = atoi(l + 12);
         else if (!strncmp(l, "our_lead_ms=", 12)) g_our_lead = atoi(l + 12);
+        else if (!strncmp(l, "rumble=", 7)) g_rumble = atoi(l + 7) != 0;
+        else if (!strncmp(l, "rumble_strength=", 16)) g_rumble_str = atoi(l + 16);
+        else if (!strncmp(l, "rumble_lead_ms=", 15)) sscanf(l + 15, "%d,%d", &g_rumble_lead[0], &g_rumble_lead[1]);
         else if (!strncmp(l, "auto_level=", 11)) pt_autolevel(atoi(l + 11) != 0);
         else if (!strncmp(l, "our_gain_db=", 12)) { g_our_gain_db = atof(l + 12); if (g_our_gain_db > 0) g_our_gain_db = 0; if (g_our_gain_db < -30) g_our_gain_db = -30; }
         else if (!strncmp(l, "split_volume=", 13)) g_split = atoi(l + 13) != 0;
@@ -353,10 +363,116 @@ static void set_order(int shuffle, int keep) {   // keep = track to stay at g_po
         if (keep >= 0) for (int k = 0; k < g_nt; k++) if (g_ord[k] == keep) { g_ord[k] = g_ord[g_pos]; g_ord[g_pos] = keep; break; }
     } else if (keep >= 0) g_pos = keep;
 }
+
+// ---------------- live radio (radio.txt live=1) ----------------
+// Like a real station (gta-radio.app): it is always on air. What plays is worked out from the clock, so tuning in,
+// Play, a restart or a new game joins the song that's on now, part-way through, at the same place every time. The
+// schedule: rounds of the whole library back to back from LIVE_EPOCH, each round in its own order (shuffle on: a hash
+// of each track's key and the round number, so the order doesn't depend on how a server lists its tracks; off: library
+// order), each track as long as the library says (unknown: 4 minutes). g_live_ms (live.txt): this console's shift of
+// the clock. While you listen songs are never cut: when one ends (or R2 / L2), the next / previous one starts from the
+// top now and the shift moves by the difference, so the station goes on from what you heard. Tracks added or removed
+// change the round's length and order: live_realign keeps the last song in its slot (see live.txt below).
+#define LIVE_EPOCH 1767225600LL     // 2026-01-01 00:00 UTC
+#define LIVE_FILE  DATA_DIR "/live.txt"
+static long long g_live_ms;
+struct lpos { long long r, start; int k, t; };   // round, the entry's start (ms on the shifted clock), its index, track
+static uint64_t g_lh[MAXT];
+static long long l_dur(int t) { return (g_t[t].secs > 0 ? g_t[t].secs : 240) * 1000LL; }
+static uint64_t l_mix(uint64_t x) {   // splitmix64
+    x += 0x9e3779b97f4a7c15ULL; x = (x ^ x >> 30) * 0xbf58476d1ce4e5b9ULL; x = (x ^ x >> 27) * 0x94d049bb133111ebULL; return x ^ x >> 31; }
+static int l_cmp(const void *a, const void *b) {
+    int x = *(const int *)a, y = *(const int *)b;
+    return g_lh[x] < g_lh[y] ? -1 : g_lh[x] > g_lh[y] ? 1 : x - y;
+}
+static void l_order(long long r) {   // round r's order into g_ord
+    uint64_t rm = l_mix((uint64_t)r);
+    for (int t = 0; t < g_nt; t++) {
+        uint64_t h = 1469598103934665603ULL;   // FNV-1a of the source and the key
+        for (const char *q = g_t[t].src->id; *q; q++) h = (h ^ (unsigned char)*q) * 1099511628211ULL;
+        for (const char *q = g_t[t].key; *q; q++) h = (h ^ (unsigned char)*q) * 1099511628211ULL;
+        g_lh[t] = g_shuffle ? l_mix(h ^ rm) : (uint64_t)t;
+        g_ord[t] = t;
+    }
+    qsort(g_ord, (size_t)g_nt, sizeof g_ord[0], l_cmp);
+}
+static long long l_clock(void) {   // ms since LIVE_EPOCH, shifted
+    struct timespec ts; clock_gettime(CLOCK_REALTIME, &ts);
+    return ((long long)ts.tv_sec - LIVE_EPOCH) * 1000LL + ts.tv_nsec / 1000000 + g_live_ms;
+}
+static void l_at(long long x, struct lpos *p) {   // the entry on at x; g_ord / g_pos: its round (Up Next shows it)
+    long long R = 0;
+    for (int t = 0; t < g_nt; t++) R += l_dur(t);
+    long long r = x / R; if (x % R < 0) r--;
+    long long o = x - r * R, c = 0; int k = 0;
+    l_order(r);
+    while (k < g_nt - 1 && c + l_dur(g_ord[k]) <= o) c += l_dur(g_ord[k++]);
+    *p = (struct lpos){ r, r * R + c, k, g_ord[k] };
+    g_pos = k;
+}
+static void l_step(struct lpos *p, int d) {   // the next (d 1) / previous (d -1) entry; g_ord holds p's round
+    if (d > 0) { p->start += l_dur(p->t); if (++p->k >= g_nt) { p->k = 0; l_order(++p->r); } }
+    else { if (--p->k < 0) { l_order(--p->r); p->k = g_nt - 1; } p->start -= l_dur(g_ord[p->k]); }
+    p->t = g_ord[p->k]; g_pos = p->k;
+}
+// live.txt: "<shift ms>\n<anchor ms>\n<key>\n". The anchor: the song live radio last started (its key) and when its
+// slot began (ms since LIVE_EPOCH, not shifted). At start and after the library or shuffle changes, live_realign moves
+// the clock so that song keeps its slot: the same song at the same place over a restart even when the library came
+// back different (a server not reached, tracks added: another round length and order).
+static char g_anc_key[512];
+static long long g_anc_ms;
+static void live_save(void) {
+    FILE *f = fopen(LIVE_FILE ".new", "w");
+    if (!f) return;
+    fprintf(f, "%lld\n%lld\n%s\n", g_live_ms, g_anc_ms, g_anc_key);
+    if (!fclose(f)) rename(LIVE_FILE ".new", LIVE_FILE);
+}
+static void live_anchor(const struct lpos *p) {   // p (on the clock as it is now) is the song live radio plays
+    snprintf(g_anc_key, sizeof g_anc_key, "%s", g_t[p->t].key);
+    g_anc_ms = p->start - g_live_ms;
+    live_save();
+}
+static void live_load(void) {
+    FILE *f = fopen(LIVE_FILE, "r");
+    g_live_ms = g_anc_ms = 0; g_anc_key[0] = 0;
+    if (!f) return;
+    if (fscanf(f, "%lld\n%lld\n", &g_live_ms, &g_anc_ms) < 1) g_live_ms = 0;
+    if (!fgets(g_anc_key, sizeof g_anc_key, f)) g_anc_key[0] = 0;
+    g_anc_key[strcspn(g_anc_key, "\r\n")] = 0;
+    fclose(f);
+}
+static void live_realign(const char *why) {   // the anchor's song back in its slot (the nearest of its round and the two around)
+    if (!g_live || !g_nt || !g_anc_key[0]) return;
+    int K = 0;
+    while (K < g_nt && strcmp(g_t[K].key, g_anc_key)) K++;
+    if (K >= g_nt) { L("live: %s: the last song isn't in the library now, the clock stays", why); return; }
+    long long R = 0;
+    for (int t = 0; t < g_nt; t++) R += l_dur(t);
+    long long xo = g_anc_ms + g_live_ms, r0 = xo / R, best = 0; int found = 0;
+    if (xo % R < 0) r0--;
+    for (long long r = r0 - 1; r <= r0 + 1; r++) {
+        l_order(r);
+        long long c = r * R;
+        for (int k = 0; k < g_nt && g_ord[k] != K; k++) c += l_dur(g_ord[k]);
+        if (!found || llabs(c - xo) < llabs(best - xo)) { best = c; found = 1; }
+    }
+    if (best != xo) {
+        g_live_ms += best - xo; live_save();
+        L("live: %s: clock %+lld s (now %+lld s) so track %d keeps its place", why, (best - xo) / 1000, g_live_ms / 1000, K);
+    }
+}
+static void live_fill(const char *why) {   // the library or the order changed: Up Next from the schedule again
+    struct lpos p;
+    if (!g_live || !g_nt) return;
+    live_realign(why);
+    l_at(l_clock(), &p);
+}
+
 static void update_label(void);
 static void toggle_shuffle(void) {
     g_shuffle = !g_shuffle;
     if (g_nt) set_order(g_shuffle, g_ord[g_pos]);
+    live_fill("shuffle");   // (live: a new schedule, around the song playing)
     save_shuffle();
     update_label();
     L("shuffle %s", g_shuffle ? "on (reshuffled)" : "off (library order)");
@@ -392,6 +508,7 @@ static int reload_library(const source *login_src, const char *login) {
     if (map_cur >= 0) g_cur = map_cur; else if (g_cur >= g_nt) g_cur = 0;
     if (g_pos >= g_nt) g_pos = 0;
     set_order(g_shuffle, map_cur);
+    live_fill("library changed");
     L("reload: %d -> %d tracks, playing track %d", was, n, map_cur);
     notify("%s: %d tracks", APP_NAME, n);
     return 0;
@@ -405,40 +522,21 @@ static double g_follow_t;
 static int g_heard = 1;              // the queue drains: someone plays it (else: another station, radio off, the pause menu)
 static const char *state_str(void) { return g_paused ? "paused" : g_heard ? "playing" : "idle"; }
 static char g_title[330], g_artist[160], g_song[200];   // now playing: "Artist - Title", and the two parts
-static uint64_t g_station;
+static uint64_t g_station;          // our station's game object (the feed plays on it), 0: none (over the tuned station)
+static fb_station *g_fbst;          // our station (the SDK's station library: fbstation.h)
+static const char *g_kind = "none (station=tuned)";   // "status": own, or why there is none
 static int g_cover;
 static double g_start;
 static int g_played, g_errors;
 
-// The station's wheel label: APP_NAME / title / artist, an empty line, the controls with the game's button glyphs.
-static void cut_utf8(char *d, size_t cap, const char *s, size_t n) {   // first n bytes of s (UTF-8 safe), '~' -> '-'
-    if (n > cap - 1) n = cap - 1;
-    if (n < strlen(s)) while (n && ((unsigned char)s[n] & 0xC0) == 0x80) n--;
-    else n = strlen(s);
-    for (size_t i = 0; i < n; i++) d[i] = s[i] == '~' ? '-' : s[i];
-    d[n] = 0;
-}
+// The station's wheel label: APP_NAME / title / artist, an empty line, the controls with the game's button glyphs
+// (fb_station_song shares the room and turns '~' in the song into '-')
 static void update_label(void) {
-    if (!g_station) return;
-    char ctl[112], art[192], tit[192], lbl[256];
-    snprintf(ctl, sizeof ctl, "~n~~n~~INPUT_SCRIPT_LT~ ~INPUT_SCRIPT_RT~ Skip   ~INPUT_SCRIPT_LS~ Shuffle: %s",
-             g_shuffle ? "On" : "Off");
-    const char *ar = g_song[0] ? g_artist : "";
-    size_t room = 191 - strlen(APP_NAME "~n~~n~") - strlen(ctl), an = strlen(ar);
-    const char *ti = g_song[0] ? g_song : g_title;
-    size_t tn = strlen(ti);
-    if (tn + an > room) {                      // share the room: the artist gets at most half
-        size_t ta = room - (an < room / 2 ? an : room / 2);
-        if (ta > tn) ta = tn;
-        if (an > room - ta) an = room - ta;
-        tn = ta;
-    }
-    cut_utf8(tit, sizeof tit, ti, tn);
-    cut_utf8(art, sizeof art, ar, an);
-    if (!g_title[0]) snprintf(lbl, sizeof lbl, "%s%s", APP_NAME, ctl);
-    else if (art[0]) snprintf(lbl, sizeof lbl, "%s~n~%s~n~%s%s", APP_NAME, tit, art, ctl);
-    else snprintf(lbl, sizeof lbl, "%s~n~%s%s", APP_NAME, tit, ctl);
-    game_station_label(lbl);
+    if (!g_fbst || strchr(g_skip, 'l')) return;
+    char ctl[112];
+    snprintf(ctl, sizeof ctl, "~INPUT_SCRIPT_LT~ ~INPUT_SCRIPT_RT~ Skip   ~INPUT_SCRIPT_LS~ Shuffle: %s", g_shuffle ? "On" : "Off");
+    int r = fb_station_song(g_fbst, g_song[0] ? g_song : g_title, g_song[0] ? g_artist : "", ctl);
+    if (r) L("label: %s", fb_station_err(r));
 }
 
 static void write_nowplaying(const char *s) {
@@ -459,6 +557,24 @@ static void pause_foot(int pause) {
 }
 static int g_place_off, g_place_resume;   // where you are is set to Off (Settings); it paused the music (play again elsewhere)
 static double g_place_t;
+static int g_live_sync;   // live radio: played again / tuned in / heard again: join the song on now (wait_room)
+
+// Where in which song: resume.txt, written every few seconds while it changes and at stop, read at the next start
+// (a stop and start, an update, the next game): the song goes on from there. "<pid> <time> <playing> <s>\n<key>\n"
+static int g_cur_open;   // g_cur's audio is open (play()), so g_outf is its position
+static void save_resume(int force) {   // force: also unchanged (a fresh time: an update, playing, goes on playing)
+    static long long last_at = -1; static int last_cur = -1, last_play = -1;
+    if (!g_cur_open || !g_nt || g_cur < 0 || g_cur >= g_nt) return;
+    long long at = (g_outf - pt_buffered()) / RATE;
+    if (at < 0) at = 0;
+    if (!force && at == last_at && g_cur == last_cur && (!g_user_pause) == last_play) return;
+    FILE *f = fopen(RESUME_FILE ".new", "w");
+    if (!f) return;
+    fprintf(f, "%d %lld %d %lld\n%s\n", (int)game_pid(), (long long)time(NULL), !g_user_pause, at, g_t[g_cur].key);
+    if (fclose(f) || rename(RESUME_FILE ".new", RESUME_FILE)) return;
+    last_at = at; last_cur = g_cur; last_play = !g_user_pause;
+}
+
 static void apply_pause(void) {
     int eff = g_user_pause;
     if (eff == g_paused) return;
@@ -467,6 +583,34 @@ static void apply_pause(void) {
     if (g_pause_hand || !eff) pause_foot(eff);
     L("%s", eff ? "paused" : "playing");
     if (!eff && g_title[0]) write_nowplaying(g_title);
+    if (!eff) g_live_sync = 1;
+    save_resume(0);
+}
+
+// Live radio: the song on now and how far into it. C_JUMP (g_override, g_start_at set) unless that's already what plays.
+static int g_start_at;   // the next track opens here (s): a resume, live radio
+static int live_join(void) {
+    g_live_sync = 0;
+    if (!g_live || !g_nt) return C_NONE;
+    long long x = l_clock(); struct lpos p; l_at(x, &p);
+    int at = (int)((x - p.start) / 1000);
+    long long here = (g_outf - pt_buffered()) / RATE;
+    if (g_cur_open && p.t == g_cur && here >= at - 3 && here <= at + 3) return C_NONE;
+    g_override = p.t; g_start_at = at;
+    live_anchor(&p);
+    L("live: on now: track %d at %d s", p.t, at);
+    return C_JUMP;
+}
+// Live radio, after track cur: the next (d 1) or previous (d -1) song from the top, now; the clock moves to match unless
+// keep (tracks failing one after another: a server down).
+static void live_next(int cur, int d, int keep) {
+    long long x = l_clock(); struct lpos p; l_at(x, &p);
+    if (p.t == cur) l_step(&p, d);   // (else: a song you picked, or the clock already on the next: that one)
+    long long dms = keep ? 0 : p.start - x;
+    g_live_ms += dms;
+    live_anchor(&p);
+    g_override = p.t; g_start_at = 0;
+    L("live: %s track %d from the top (clock %+.1f s, now %+lld s)", d > 0 ? "next" : "previous", p.t, dms / 1000.0, g_live_ms / 1000);
 }
 
 // ---------------- control protocol (PROTOCOL.md) ----------------
@@ -510,6 +654,17 @@ static int do_cmd(const char *c) {
         g_headphone_muffle = strstr(c + 6, "on") != NULL || strchr(c + 6, '1') != NULL;
         save_setting("headphone_muffle", g_headphone_muffle ? "1" : "0");
         L("headphones muffle %s", g_headphone_muffle ? "on" : "off");
+        return C_NONE;
+    }
+    if (!strncmp(c, "live", 4)) {   // "live on|off": live radio; "live reset": its clock back to everyone's (skips undone)
+        if (strstr(c + 4, "reset")) { g_live_ms = 0; g_anc_key[0] = 0; live_save(); L("live: clock reset"); }
+        else {
+            g_live = strstr(c + 4, "on") != NULL || strchr(c + 4, '1') != NULL;
+            save_setting("live", g_live ? "1" : "0");
+            L("live radio %s", g_live ? "on" : "off");
+        }
+        if (g_live) { live_fill("on"); g_live_sync = 1; }   // (on: joins what's on now if it plays; off: the song plays on)
+        else if (g_nt) set_order(g_shuffle, g_cur);
         return C_NONE;
     }
     if (!strncmp(c, "split", 5)) {   // "split on|off": separate on-foot / vehicle levels (both start at the current Media)
@@ -659,6 +814,12 @@ static int do_cmd(const char *c) {
                                    if (g_game_ok) game_peek(a, sp ? atoi(sp + 1) : 4); return C_NONE; }
     if (!strncmp(c, "pcap", 4)) { pt_pcap(); return C_NONE; }
     if (!strncmp(c, "capture", 7)) { spk_capture(); return C_NONE; }
+    if (!strncmp(c, "dancewatch", 10)) { if (g_game_ok) game_dancewatch(atoi(c + 10) > 0 ? atoi(c + 10) : 3600); return C_NONE; }
+    if (!strncmp(c, "dancediag", 9) || !strncmp(c, "dancereset", 10)) { if (g_game_ok) game_dance_diag(c[5] == 'r'); return C_NONE; }
+    if (!strncmp(c, "beatbpm", 7)) { if (g_game_ok) game_beat_bpm((float)atof(c + 7)); return C_NONE; }
+    if (!strncmp(c, "beatgenre", 9)) { if (g_game_ok) game_beat_genre(atoi(c + 9)); return C_NONE; }
+    if (!strncmp(c, "beatdiag", 8)) { if (g_game_ok) game_beat_diag(); return C_NONE; }
+    if (!strncmp(c, "catwatch", 8)) { if (g_game_ok) game_catwatch(atoi(c + 8) > 0 ? atoi(c + 8) : 120); return C_NONE; }
     if (!strncmp(c, "voices", 6)) { pt_watch(atoi(c + 6) > 0 ? atoi(c + 6) : 60); return C_NONE; }
     if (!strncmp(c, "iconstat", 8)) { if (g_game_ok) game_icon_stat(); return C_NONE; }
     if (!strncmp(c, "iconload", 8)) { if (g_game_ok) { int r = game_icon_load(); L("icons: load %d", r); } return C_NONE; }
@@ -733,15 +894,15 @@ static int diag(char *d, size_t n) {
         "uptime: %.0fs\n"
         "state: %s\n"
         "track: %d/%d  \"%s\"\n"
-        "library: %d tracks (%s), shuffle=%d, queued %d\n"
+        "library: %d tracks (%s), shuffle=%d, queued %d, live radio %s (clock %+lld s)\n"
         "game: pid %d, %s, station %s\n"
         "radio feed: %s, buffered %.2f s\n"
         "tracks played: %d\n"
         "errors: %d\n",
         APP_NAME, APP_VERSION, now_s() - g_start, g_paused ? "paused" : "playing",
         g_nt ? g_cur + 1 : 0, g_nt, g_title,
-        g_nt, g_lib_ok ? src_summary() : "no source answered", g_shuffle, g_nq,
-        (int)game_pid(), g_game_ok ? "attached" : "waiting", g_station ? "The Vault" : "tuned",
+        g_nt, g_lib_ok ? src_summary() : "no source answered", g_shuffle, g_nq, g_live ? "on" : "off", g_live_ms / 1000,
+        (int)game_pid(), g_game_ok ? "attached" : "waiting", g_kind,
         g_active ? "active" : "idle", pt_buffered() / (double)RATE,
         g_played, g_errors);
 }
@@ -1028,7 +1189,7 @@ static int poll_cmd(void) {
                 for (int i = 0; i < k; i++) if (game_wheel_station(i) == g_rstop) { cur = i; break; }
             }
             else if (k > 0 && st_pending(now_s()) && g_st_target < k) cur = g_st_target;   // (a station being switched to: its name)
-            else if (k > 0 && cur < 0 && g_foot && !g_paused) {   // the game's radio off, ours playing on foot (the controller /
+            else if (k > 0 && cur < 0 && g_foot && !g_paused && !pt_in_vehicle()) {   // the game's radio off, ours playing on foot (the controller /
                 int i = 0;                                        // TV through the service): ours is the station, not "Off"
                 for (char *q = nm; q; q = strchr(q, '\t'), q = q ? q + 1 : NULL, i++)
                     if (!strncmp(q, APP_NAME, strlen(APP_NAME)) && (q[strlen(APP_NAME)] == '\t' || !q[strlen(APP_NAME)])) { cur = i; break; }
@@ -1067,7 +1228,7 @@ static int poll_cmd(void) {
             else if (n > 0) {   // quick presses add up: each moves the target (shown at once by "stations"), the tune
                                 // waits for 0.4 s without a press (a tune per press retuned the game faster than it settles)
                 if (st_pending(now_s())) cur = g_st_target;
-                else if (cur < 0 && g_foot && !g_paused) {   // ours playing on foot (the game's radio off): step from ours
+                else if (cur < 0 && g_foot && !g_paused && !pt_in_vehicle()) {   // ours playing on foot (the game's radio off): step from ours
                     int i = 0;
                     for (char *q = nm; q; q = strchr(q, '\t'), q = q ? q + 1 : NULL, i++)
                         if (!strncmp(q, APP_NAME, strlen(APP_NAME)) && (q[strlen(APP_NAME)] == '\t' || !q[strlen(APP_NAME)])) { cur = i; break; }
@@ -1083,10 +1244,24 @@ static int poll_cmd(void) {
             m = snprintf(a, sizeof a, k ? "err %s" : "ok", k == -2 ? "vehicle" : k == -9 ? "game" : "failed");
         }
         else if (!strncmp(c, "diag", 4)) m = diag(a, sizeof a);
+        else if (!strncmp(c, "rumble", 6)) {   // "rumble" (stats), "rumble on|off", "rumble <strength 1..100>", "rumble lead <car ms> <foot ms>"
+            const char *x = c + 6; while (*x == ' ') x++;
+            char v[24];
+            if (!strncmp(x, "lead", 4)) { sscanf(x + 4, "%d %d", &g_rumble_lead[0], &g_rumble_lead[1]); rumble_lead(g_rumble_lead[0], g_rumble_lead[1]);
+                                          snprintf(v, sizeof v, "%d,%d", g_rumble_lead[0], g_rumble_lead[1]); save_setting("rumble_lead_ms", v); }
+            else if (*x) {
+                if (!strncmp(x, "on", 2)) g_rumble = 1; else if (!strncmp(x, "off", 3)) g_rumble = 0;
+                else { g_rumble_str = atoi(x); g_rumble_str = g_rumble_str < 1 ? 1 : g_rumble_str > 100 ? 100 : g_rumble_str; g_rumble = 1;
+                       snprintf(v, sizeof v, "%d", g_rumble_str); save_setting("rumble_strength", v); }
+                save_setting("rumble", g_rumble ? "1" : "0");
+                rumble_set(g_rumble, g_rumble_str);
+            }
+            rumble_stats(a, sizeof a); m = (int)strlen(a);
+        }
         else if (!strncmp(c, "spk", 3))   // the speaker settings (phone app's Settings page)
-            m = snprintf(a, sizeof a, "foot %d out %s padcar %d vol %d sync %d svc %d carlead %d pocket %d mode %d radio %d veh %d media %d split %d mf %d mc %d overall %d pad %d psvc %d muffle %d car %d", g_foot,
+            m = snprintf(a, sizeof a, "foot %d out %s padcar %d vol %d sync %d svc %d carlead %d pocket %d mode %d radio %d veh %d media %d split %d mf %d mc %d overall %d pad %d psvc %d muffle %d car %d live %d", g_foot,
                          out_name(g_foot_out), g_pad_car, g_foot_vol, g_sync_ms, spk_connected(), g_car_lead, g_pocket, spk_mode(),
-                         g_game_ok ? pt_radio_on() : -1, g_game_ok ? pt_in_vehicle() : 0, g_media, g_split, g_lvl_foot, g_lvl_car, g_overall, g_pad_pct / 10, spk_version() >= 7, g_headphone_muffle, g_car);
+                         g_game_ok ? pt_radio_on() : -1, g_game_ok ? pt_in_vehicle() : 0, g_media, g_split, g_lvl_foot, g_lvl_car, g_overall, g_pad_pct / 10, spk_version() >= 7, g_headphone_muffle, g_car, g_live);
         if (m >= 0) {
             if (m > (int)sizeof a - 1) m = (int)sizeof a - 1;
             sendto(g_ctl, a, (size_t)m, 0, (struct sockaddr *)&from, fl);
@@ -1112,6 +1287,44 @@ static int poll_cmd(void) {
 
 // ---------------- the game ----------------
 static double g_pad_t, g_feed_t, g_alive_t;
+// Our station's picture: the album art (cover.c), or as the pocket radio the game station the car plays (g_art_st: the
+// phone's art is our picture), never while the radio wheel is open (there our slot shows ours, the station its own).
+// Only changes are written (64 KB each), none while the game is paused. The phone (cover_publish: Now Playing and the
+// home screen card) follows g_art_st whether the wheel is open or not: the station's art while one plays, else the
+// album art.
+static uint64_t g_art_st;
+static void art_tick(void) {
+    static uint8_t cov[FB_STATION_ICON_BYTES], stn[FB_STATION_ICON_BYTES];
+    static int have_cov, stn_saved, last_r; static uint64_t shown = 1, stn_of; static double retry_t, fail_t;   // shown: 0 ours, else that station (1: nothing in); stn_of: the station in stn
+    if (!g_fbst || !g_cover) return;
+    int nc = cover_take(cov), sn = 0; if (nc) { have_cov = 1; if (!shown) shown = 1; }
+    double t = now_s();
+    uint64_t st = g_art_st;
+    if (st && !pt_game_paused() && (st != stn_of || (stn_saved && t - retry_t >= 1))) {   // (the saved copy or the plain picture: the live one tried each second)
+        retry_t = t;
+        int r = game_station_art(st, stn);
+        if (st != stn_of || r == 0) {
+            if (r < 0 && st != stn_of) L("pocket radio: station %llx's art isn't loaded or saved: the plain radio picture", (unsigned long long)st);
+            if (r < 0) memcpy(stn, cover_plain(), sizeof stn);
+            stn_of = st; stn_saved = r != 0; sn = 1;
+        }
+    }
+    {   // the phone: only on a change (cover_publish also skips the same picture)
+        static uint64_t ph = 1;
+        uint64_t k = st && st == stn_of ? st : 0;
+        if (k != ph || (k ? sn : nc)) { ph = k; cover_publish(k ? stn : have_cov ? cov : NULL); }
+    }
+    if (strchr(g_skip, 'i') || pt_game_paused() || (last_r && t - fail_t < 5)) return;   // (refused: asked again every 5 s)
+    uint64_t want = st && st == stn_of && !game_wheel_open() ? st : 0;
+    const uint8_t *pic = NULL;
+    if (!want) { if (shown) pic = have_cov ? cov : cover_plain(); }
+    else if (want != shown || sn) pic = stn;
+    if (!pic) return;
+    int r = fb_station_icon(g_fbst, pic);
+    if (r != last_r) L("picture: %s", r ? fb_station_err(r) : "in");
+    last_r = r; shown = r ? 1 : want; if (r) fail_t = t;
+}
+
 static void station_due(double t) {   // the station pill's target, once the presses stopped
     if (!g_st_due || t < g_st_due) return;
     g_st_due = 0;
@@ -1132,13 +1345,23 @@ static int poll_game(void) {
         else if (!seen_t) seen_t = t;
         else if (!done && t - seen_t > 10) { done = 1; L("icons: load %d", game_icon_load()); }
     }
-    if (g_game_ok && g_station && t - g_pad_t >= 0.05) {
+    if (g_game_ok && g_fbst && t - g_pad_t >= 0.05) {
         g_pad_t = t;
-        game_live_tick();
-        int w = game_wheel_pad();
-        if (w == 1) { L("wheel: R2, next"); return C_NEXT; }
-        if (w == -1) { L("wheel: L2, previous"); return C_PREV; }
-        if (w == 2) toggle_shuffle();
+        game_tune_tick();
+        art_tick();
+        fb_station_event ev;
+        while (fb_station_poll(g_fbst, &ev) > 0) {
+            if (ev.type == FB_STATION_EV_NEXT) { L("wheel: R2, next"); return C_NEXT; }
+            if (ev.type == FB_STATION_EV_PREV) { L("wheel: L2, previous"); return C_PREV; }
+            if (ev.type == FB_STATION_EV_L3) toggle_shuffle();
+            if (ev.type == FB_STATION_EV_TUNED || ev.type == FB_STATION_EV_UNTUNED) L("wheel: our station %s", ev.type == FB_STATION_EV_TUNED ? "tuned" : "tuned away");
+            if (ev.type == FB_STATION_EV_GONE) {
+                fb_station_close(g_fbst); g_fbst = NULL;
+                if (!game_alive()) { L("game: the process is gone"); return C_GONE; }
+                L("station: the game's radio was made again (our station went with it): stopping; start %s again", APP_NAME);
+                return C_STOP;
+            }
+        }
     }
     if (t - g_feed_t >= 0.25) {
         g_feed_t = t;
@@ -1151,17 +1374,18 @@ static int poll_game(void) {
             else if (strchr(g_skip, 'm')) hook_tries = 20;
             else L("tv mute: no hook yet (try %d of 20), zeroing the rings meanwhile", hook_tries);
         }
-        if (g_game_ok && g_station) {   // pocket radio: the art shows the game station the car plays
+        if (g_game_ok && g_fbst) {   // pocket radio: the art shows the game station the car plays
             uint64_t tn = game_tuned(), pend = st_pending(t) ? game_wheel_station(g_st_target) : 0;
-            if (pend) game_icon_station(pend != g_station ? pend : 0);   // a station being switched to: its art at once
-            else if (g_rstop && !pt_radio_on()) game_icon_station(g_rstop);   // stopped: its art stays
-            else game_icon_station(pt_radio_on() && tn && tn != g_station ? tn : 0);
+            if (pend) g_art_st = pend != g_station ? pend : 0;   // a station being switched to: its art at once
+            else if (g_rstop && !pt_radio_on()) g_art_st = g_rstop;   // stopped: its art stays
+            else g_art_st = pt_radio_on() && tn && tn != g_station ? tn : 0;
+            game_icon_cache_tick();
         }
         static long rd0 = -1; static double moved_t;
         long rp = pt_read_pos();
         if (rp != rd0 || pt_buffered() < HIGH / 2) { rd0 = rp; moved_t = t; }   // (a short queue: still filling, not stuck)
         int h = t - moved_t < 1.0;
-        if (h != g_heard) { g_heard = h; L("%s", h ? "heard again" : "not heard: holding the track (another station, radio off or paused)"); }
+        if (h != g_heard) { g_heard = h; L("%s", h ? "heard again" : "not heard: holding the track (another station, radio off or paused)"); if (h) g_live_sync = 1; }
         int a = pt_active();
         if (a != g_active) {
             g_active = a;
@@ -1169,6 +1393,8 @@ static int poll_game(void) {
             if (a && g_track_notify && g_title[0]) notify("\xe2\x99\xaa %s", g_title);
         }
     }
+    if (g_game_ok) { game_catwatch_tick(); game_dancewatch_tick(); }
+    rumble_active(g_game_ok && g_heard && !g_paused && !pt_game_paused());
     if (t - g_follow_t >= 0.05) {   // getting in / out: checked 20 times a second (the switch is heard at once)
         g_follow_t = t;
         int v = pt_in_vehicle();
@@ -1219,6 +1445,7 @@ static int poll_game(void) {
                 static int was = -1; int now = on && tn == g_station;
                 if (was == 0 && now && g_user_pause) { g_user_pause = 0; g_pause_hand = 0; apply_pause(); L("our station tuned: playing"); }
                 if (was < 0 && now && g_user_pause) { g_user_pause = 0; g_pause_hand = 0; apply_pause(); L("our station on at the start: playing"); }
+                if (was == 0 && now) g_live_sync = 1;   // (live radio: tuned in, join what's on now)
                 was = now;
             }
             if (g_pause_hand && !v && t - sw_t < 2) {   // paused, just out of a vehicle: the on-foot radio off (nothing carried;
@@ -1254,14 +1481,17 @@ static int wait_room(void) {
         int c = poll_cmd();
         if (!c) c = poll_game();
         if (c) return c;
+        static double sv_t; double t = now_s();
+        if (t - sv_t >= 5) { sv_t = t; save_resume(0); }
         if (g_paused) { usleep(20000); continue; }
+        if (g_live_sync && (c = live_join())) return c;
         g_lastq = pt_buffered();
         if (g_lastq < HIGH) return C_NONE;
         usleep(20000);
     }
 }
 
-static int g_start_at;   // the first track opens here (s): carried over a restart
+static int g_open_failed;   // play() returned because the track would not open
 static int play(int i) {
     const source *src = g_t[i].src;
     static char key[512];             // (a reload during the track frees g_t's strings)
@@ -1274,40 +1504,51 @@ static int play(int i) {
     if (g_cover) cover_track(src, key, g_t[i].album_key);
     update_label();
     int at0 = g_start_at; g_start_at = 0;
+    if (secs > 0 && at0 >= secs) at0 = secs > 2 ? secs - 2 : 0;
+    g_cur_open = 0; g_open_failed = 0;
     g_outf = (long long)at0 * RATE; g_lastq = 0;
     void *p = src->open(key, at0, why, sizeof why);
     if (!p) {
-        g_errors++;
+        g_errors++; g_open_failed = 1;
         L("track %d (%s %s): cannot open: %s", i, src->id, key, why);
         for (int k = 0; k < 10; k++) { int c = poll_cmd(); if (!c) c = poll_game(); if (c) return c; usleep(50000); }
         return C_NEXT;
     }
     src->info(p, inf, sizeof inf);
-    g_played++;
-    L("playing track %d %s %s (%s, %d s)", i, src->id, key, inf, secs);
+    g_played++; g_cur_open = 1;
+    if (at0) L("playing track %d %s %s (%s, %d s) from %d s", i, src->id, key, inf, secs, at0);
+    else L("playing track %d %s %s (%s, %d s)", i, src->id, key, inf, secs);
     if (!g_paused) write_nowplaying(g_title);
     if (g_track_notify && pt_active()) notify("\xe2\x99\xaa %s", g_title);
+    save_resume(0);
     static int16_t buf[PKT * 2];
     int cmd = C_NONE, again = 0;
+    long long ok_from = g_outf, held_at = -1;   // since the last reopen; where a long hold (paused, not heard) ended
     for (;;) {
+        double w0 = now_s();
         if ((cmd = wait_room())) break;
+        if (now_s() - w0 > 10) held_at = g_outf;   // (the stream sat unread: a server may have dropped it meanwhile)
         long k = src->read(p, buf, PKT);
-        if (k <= 0 && secs > 0 && g_outf < (long long)(secs - 3) * RATE && again < 3) {
-            // cut short (an error, or a server dropped a stream held while nobody listened): on from there
+        // cut short (an error, or a server dropped a stream held while nobody listened): on from there. The length
+        // known: anything short of it; unknown: an end right after a hold (if it really was the end, the reopened
+        // stream ends at once and the next track plays)
+        int cut = k < 0 || (k == 0 && (secs > 0 ? g_outf < (long long)(secs - 3) * RATE : held_at >= 0 && g_outf - held_at < 10LL * RATE));
+        if (cut && again < 3) {
             int at = (int)(g_outf / RATE);
             L("track %d: stream %s at %d of %d s: opening it again from there", i, k < 0 ? "error" : "ended", at, secs);
             src->close(p);
             p = src->open(key, at, why, sizeof why);
-            again++;
+            again++; held_at = -1; ok_from = g_outf;
             if (p) continue;
             L("track %d: cannot open again: %s", i, why);
-            g_errors++;
+            g_errors++; g_cur_open = 0; g_open_failed = 1;
             return C_NEXT;
         }
         if (k < 0) { g_errors++; L("track %d: stream error", i); break; }
         if (k == 0) break;
         pt_push(buf, (int)k);
         g_outf += k;
+        if (again && g_outf - ok_from > 30LL * RATE) again = 0;   // (playing on fine: a later drop gets its tries again)
     }
     src->close(p);
     return cmd;
@@ -1396,7 +1637,26 @@ int main(void) {
             if (!game_alive()) { L("game: gone before attaching"); return 0; }
         }
     }
-    if (g_station_mode) g_station = game_station_setup();
+    remove(DATA_DIR "/vault_icon.bin"); remove(DATA_DIR "/label.txt");   // (our own picture and label before the station library)
+    if (g_station_mode) {   // our station: the SDK's station library makes it (or finds it again: kept for the game's run)
+        fb_station_desc d = { .slug = "fruitymusic", .id = "main", .name = APP_NAME, .log = L,
+                              .flags = FB_STATION_PAD | (strchr(g_skip, 'b') ? 0 : FB_STATION_BLANK_SONG) };
+        int r = FB_STATION_NOGAME;
+        for (int k = 0; k < 40 && (r == FB_STATION_NOGAME || r == FB_STATION_BUSY); k++) {   // (up to 2 min: the game may not be in play yet)
+            if (k) for (int w = 0; w < 30; w++) { if (poll_cmd() == C_STOP) { L("stopped"); return 0; } usleep(100000); }
+            r = fb_station_open(&d, &g_fbst);
+            if (r) L("station: not made: %s", fb_station_err(r));
+        }
+        fb_station_state ss;
+        if (!r && !fb_station_state_get(g_fbst, &ss) && ss.object) {
+            g_station = ss.object; g_kind = "own";
+            L("station: ours on the wheel (%08x, station %llx, %d tracks, song line %s)", ss.hash, (unsigned long long)ss.object, ss.tracks,
+              ss.song_blanked ? "blank" : "kept");
+        } else if (!r) { fb_station_close(g_fbst); g_fbst = NULL; L("station: made, but no game object: not used"); r = FB_STATION_FAILED; }
+        if (r == FB_STATION_OLDHOST) { g_kind = "none (FruitBasket too old)"; L("station: none on the wheel: FruitBasket 0.2.9 or newer is needed for it. The music plays over whichever station is tuned, and to the phone and controller as set"); }
+        else if (r) g_kind = "none (not made)";
+    }
+    game_station_set(g_station);
     if (g_station) {
         pt_only(g_station);         // before the feed starts, so no other station is ever fed
         if (cover_start(L) == 0) g_cover = 1;
@@ -1407,54 +1667,61 @@ int main(void) {
     L("output: the game's radio, pid %d", (int)game_pid());
     apply_spk();
     if (spk_start(L)) L("speaker: thread could not start");
+    rumble_set(g_rumble, g_rumble_str); rumble_lead(g_rumble_lead[0], g_rumble_lead[1]);
+    if (rumble_start(L)) L("rumble: thread could not start");
 
-    {   // a copy stopped moments ago in this same game (an update): its track, from where it was, playing if it played
+    {   // the song the last run played (resume.txt), from where it was: always (a stop and start, the next game); and
+        // playing if it played in this same game moments ago (an update). Live radio: what's on now instead (the loop)
         FILE *f = fopen(RESUME_FILE, "r");
         if (f) {
             int pid = 0, playing = 0; long long when = 0, at = 0; char key[512] = "";
             int ok = fscanf(f, "%d %lld %d %lld\n", &pid, &when, &playing, &at) == 4 && fgets(key, sizeof key, f);
-            fclose(f); unlink(RESUME_FILE);
+            fclose(f);
             key[strcspn(key, "\n")] = 0;
             long long age = (long long)time(NULL) - when;
-            if (ok && pid == (int)game_pid() && age >= 0 && age < 120) {
-                for (int k = 0; k < g_nt; k++) if (!strcmp(g_t[k].key, key)) {
-                    g_override = k; g_start_at = (int)at;
-                    for (int j = 0; j < g_nt; j++) if (g_ord[j] == k) { g_pos = j; break; }
-                    break;
-                }
-                if (playing) { g_user_pause = 0; g_pause_hand = 0; apply_pause(); }
-                L("resume: %s, track %d at %lld s (stopped %lld s ago)", playing ? "playing" : "paused", g_override, at, age);
+            int same = ok && pid == (int)game_pid() && age >= 0 && age < 120, k = -1;
+            if (ok && !g_live) for (k = 0; k < g_nt && strcmp(g_t[k].key, key); k++) ;
+            if (k >= 0 && k < g_nt) {
+                for (int j = 0; j < g_nt; j++) if (g_ord[j] == k) { g_pos = j; break; }
+                if (g_t[k].secs > 0 && at >= g_t[k].secs - 3) g_pos = (g_pos + 1) % g_nt;   // (at its very end: the next one)
+                else { g_override = k; g_start_at = (int)at; }
             }
+            if (same && playing) { g_user_pause = 0; g_pause_hand = 0; apply_pause(); }
+            if (ok && g_live) L("resume: %s, live radio: the song on now (saved %lld s ago)", same && playing ? "playing" : "paused", age);
+            else if (ok) L("resume: %s, track %d at %lld s (saved %lld s ago%s)", same && playing ? "playing" : "paused", k < g_nt ? k : -1, at, age,
+                           k >= g_nt ? ", not in the library now" : "");
         }
     }
+    live_load();   // live radio's clock shift and the song it last played
+    if (g_live) { L("live radio on (clock %+lld s, last track %.40s)", g_live_ms / 1000, g_anc_key[0] ? g_anc_key : "none"); live_fill("start"); }
     int c = C_NONE;
     for (;;) {
         if (!g_nt && (c = idle())) break;
+        if (g_live && g_override < 0) { struct lpos p; long long x = l_clock(); l_at(x, &p); g_override = p.t; g_start_at = (int)((x - p.start) / 1000); live_anchor(&p); }
         int i = g_override >= 0 ? g_override : g_ord[g_pos];
         g_override = -1;
         g_cur = i;
         c = play(i);
         if (c == C_STOP || c == C_GONE) break;
-        if (c == C_NEXT || c == C_PREV || c == C_JUMP) { pt_flush(); spk_flush(); }
+        if (c == C_NEXT || c == C_PREV || c == C_JUMP) { pt_flush(); spk_flush(); rumble_flush(); }
         if (c == C_JUMP) continue;
+        static int fails; fails = g_open_failed ? fails + 1 : 0;   // (live: one broken track is skipped like R2; while a
+                                                                   // server is down the clock isn't run on track by track)
+        if (g_live && (c == C_PREV || !g_nq)) { live_next(g_cur, c == C_PREV ? -1 : 1, fails > 1); continue; }
         if (c == C_PREV) { if (i == g_ord[g_pos]) g_pos = (g_pos + g_nt - 1) % g_nt; }
         else if (g_nq) { g_override = g_q[0]; memmove(g_q, g_q + 1, (size_t)(g_nq - 1) * sizeof g_q[0]); g_nq--; }
         else g_pos = (g_pos + 1) % g_nt;
     }
+    save_resume(1);   // the next copy goes on from here (playing, if this one was and it's the same game)
     pt_flush();
     spk_stop();
-    if (c == C_GONE) { L("game exited: stopping"); spk_upgrade(L); return 0; }   // nothing to restore in a dead process
-    if (g_nt && g_cur >= 0 && g_cur < g_nt) {   // stopped in a running game (an update, a new copy): the next copy goes on
-        FILE *f = fopen(RESUME_FILE, "w");      // from here, playing if this one was
-        long long at = (g_outf - pt_buffered()) / RATE;
-        if (f) { fprintf(f, "%d %lld %d %lld\n%s\n", (int)game_pid(), (long long)time(NULL), !g_user_pause, at < 0 ? 0 : at, g_t[g_cur].key); fclose(f); }
-    }
+    if (c == C_GONE) { if (g_fbst) fb_station_close(g_fbst); L("game exited: stopping"); spk_upgrade(L); return 0; }   // nothing to restore in a dead process
     pt_pause(1);
     if (g_cover) cover_stop();
     pt_mute_list(0);
     game_foot_mix_restore();
-    game_car_power(1);   // the vehicle's radio as the game had it
-    if (g_station) game_station_restore();
+    game_restore();   // the vehicle's radio, the TV mute, the on-foot hooks
+    if (g_fbst) { fb_station_close(g_fbst); g_fbst = NULL; }   // hidden (kept for the game's run), its row, name, song line and picture out
     notify("%s stopped", APP_NAME);
     L("stopped");
     return 0;
