@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.2.8
+
+- The Radio tab now shows the song and artist under the station you’re listening to
+- Fixed Now Playing and the home screen widget showing your paused music instead of the in-game radio when switching stations. For the widget artwork fix, update [FruitBasket](https://github.com/hadobedo/FruitBasket/releases/tag/v0.3.1) to 0.3.1
+
 ## 0.2.7
 
 - Now Playing and the home screen card show the game station's picture while you're tuned to one, even with the radio wheel open, and the right one when you switch stations. Album art shows only on FruityMusic

@@ -16,6 +16,7 @@
 #include <arpa/inet.h>
 #include "phone.h"
 #include "app_gen.h"
+#include "gs.h"
 
 #define ROWS 6          // layout.py ROWS
 #define SRC_ROWS 3      // Sources: list_rows(False, 3)
@@ -166,33 +167,33 @@ static void now_playing(double t) {
     }
     phone_require(0, 1); g_radio_seen = 1;
     split(st + pos, artist, title, sizeof title);
-    char gs[400];   // pocket radio: the car plays a game station: "<elapsed ms> <length ms> <station>\t<title>\t<artist>"
-    int got = !radio_cmd("gs", gs, sizeof gs);
-    g_rstopped = got && gs[0] == 'S' && gs[1] == ' ';
+    char gs[400];   // pocket radio: the car plays a game station (gs.h: the reply and its cases)
+    gs_now g; int kind = radio_cmd("gs", gs, sizeof gs) ? GS_NONE : gs_parse(gs, &g);
+    g_rstopped = kind == GS_STOPPED;
     if (g_rstopped) {   // a game station stopped (Stop): it stays on screen, Play turns it on again
-        clean(title, gs + 2, sizeof title); snprintf(g_station, sizeof g_station, "%.60s", gs + 2);
+        clean(title, g.station, sizeof title); snprintf(g_station, sizeof g_station, "%.60s", g.station);
         snprintf(artist, sizeof artist, "Stopped");
         track_time(-1, -1, 0, t); g_playing = 0;
         phone_text(0, title); phone_text(1, artist);
         phone_int(2, sh << 1 | bits()); phone_int(4, 1); phone_int(5, g_hop_on ? 2 + g_hop_active : 0); phone_int(6, g_hop_on | g_split << 1 | g_muffle << 2);
         g_gs_t = t; return;
     }
-    if (got && gs[0] != '-' && sscanf(gs, "%d %d %n", &el, &tot, &pos) >= 2 && pos) {
-        char *sn = gs + pos, *ti = strchr(sn, '\t'), *ar = ti ? strchr(ti + 1, '\t') : NULL;
-        if (ti) *ti++ = 0;
-        if (ar) *ar++ = 0;
-        clean(title, ti && *ti ? ti : sn, sizeof title);
+    if (kind == GS_ON) {   // (times below 0: between two songs or a station being switched to; the song may be blank then)
+        const char *sn = g.station;
+        char song[160]; clean(song, g.title, sizeof song);   // the station's song, "" while the radio doesn't know it
+        clean(title, song[0] ? song : sn, sizeof title);
         snprintf(g_station, sizeof g_station, "%.60s", sn);
-        clean(artist, ar && *ar ? ar : " ", sizeof artist);   // the artist only (the station shows in its own pill)
+        clean(artist, g.artist[0] ? g.artist : " ", sizeof artist);   // the artist only (the station shows in its own pill)
         track_time(-1, -1, 1, t);   // a game station: no bar or times (its length is rarely known)
         g_playing = 1;
         phone_text(0, title); phone_text(1, artist);
         phone_int(2, 1 | sh << 1 | bits()); phone_int(4, 3); phone_int(5, g_hop_on ? 2 + g_hop_active : 0); phone_int(6, g_hop_on | g_split << 1 | g_muffle << 2);
         g_gs_t = t;
-        if (strcmp(sn, g_hop_st)) { snprintf(g_hop_st, sizeof g_hop_st, "%s", sn); snprintf(g_hop_ti, sizeof g_hop_ti, "%s", title); }
-        else if (strcmp(title, g_hop_ti)) {   // the station's song changed: station shuffle moves on (not more than once in 20 s)
-            int had = g_hop_ti[0] != 0; snprintf(g_hop_ti, sizeof g_hop_ti, "%s", title);
-            if (had && title[0] && g_hop_on && g_hop_active && t - g_hop_t > 20) {
+        // station shuffle follows the song only: a blank one (the station's name stands in) is not a song change
+        if (strcmp(sn, g_hop_st)) { snprintf(g_hop_st, sizeof g_hop_st, "%s", sn); snprintf(g_hop_ti, sizeof g_hop_ti, "%s", song); }
+        else if (song[0] && strcmp(song, g_hop_ti)) {   // the station's song changed: station shuffle moves on (not more than once in 20 s)
+            int had = g_hop_ti[0] != 0; snprintf(g_hop_ti, sizeof g_hop_ti, "%s", song);
+            if (had && g_hop_on && g_hop_active && t - g_hop_t > 20) {
                 char rr[64]; g_hop_t = t; radio_cmd("station r", rr, sizeof rr); phone_log("station shuffle: song over, %s", rr[0] ? rr : "no reply");
             }
         }
@@ -245,6 +246,8 @@ static void stations_refresh(void) {   // Radio: the game's stations, ROWS at a 
     if (radio_cmd("stations", r, sizeof r) || !strcmp(r, "-") || sscanf(r, "%d %d%n", &cur, &n, &pos) < 2) {
         phone_text(2, !strcmp(r, "-") ? "Waiting for the game's radio" : "The radio is not running"); phone_text(3, " "); g_total = 0; return; }
     g_total = n;
+    char gs[400]; gs_now g;   // the tuned game station's song (a stopped one: "Playing" as before)
+    int got = cur >= 0 && !radio_cmd("gs", gs, sizeof gs) ? gs_parse(gs, &g) : GS_NONE;
     char *p = strchr(r + pos, '\n'), *e = p ? p + 1 : NULL;
     int bad = g_tune_msg[0] && phone_now() < g_tune_until;
     for (int k = 0; e && k < g_off[P_RADIO] + ROWS; k++) {
@@ -252,7 +255,9 @@ static void stations_refresh(void) {   // Radio: the game's stations, ROWS at a 
         if (k >= g_off[P_RADIO]) {
             char ta[TITLE_BYTES + 4], aa[ARTIST_BYTES + 4], cl[64];
             clean(cl, e, sizeof cl); cut(ta, cl, TITLE_CHARS, TITLE_BYTES);
-            cut(aa, k == cur ? "Playing" : " ", ARTIST_CHARS, ARTIST_BYTES);
+            char sl[340] = "";   // the tuned station: its song (gs), "Playing" until the radio knows it; the others: nothing
+            if (k == cur && got == GS_ON && gs_same_station(e, g.station)) { char raw[340]; gs_song_line(&g, raw, sizeof raw); clean(sl, raw, sizeof sl); }
+            cut(aa, k == cur ? (sl[0] ? sl : "Playing") : " ", ARTIST_CHARS, ARTIST_BYTES);
             if (bad && k == g_tune_idx) cut(aa, g_tune_msg, ARTIST_CHARS, ARTIST_BYTES);
             g_kind[i] = 's'; g_idx[i] = k;
             o += (size_t)snprintf(ti + o, sizeof ti - o, "%s%s~n~ ~n~ ", i ? "~n~" : "", ta);

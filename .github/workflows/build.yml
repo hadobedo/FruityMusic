@@ -34,6 +34,8 @@ jobs:
           echo "PS5_PAYLOAD_SDK=$(dirname "$(dirname "$cc")")" >> "$GITHUB_ENV"
       - name: Installers
         run: make release
+      - name: Phone and radio tests
+        run: make check && sh tests/phone.sh
       - name: Collect
         run: |
           mkdir out

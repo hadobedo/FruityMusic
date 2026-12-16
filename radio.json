@@ -1,9 +1,9 @@
 {
   "slug": "fruityfish_radio",
   "name": "FruityMusic radio",
-  "version": "0.2.7",
+  "version": "0.2.8",
   "description": "Radio on foot and on the DualSense, plus Jellyfin, Plex and local music",
-  "changes": "Hands the song's album art to the phone app (Now Playing and the home screen card)",
+  "changes": "Includes the phone update for in-game station titles and artists",
   "kind": "payload",
   "start": "game",
   "stop": "clean",
