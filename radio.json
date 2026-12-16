@@ -3,7 +3,7 @@
   "name": "FruityMusic radio",
   "version": "0.3.0",
   "description": "Radio on foot and on the DualSense, plus Jellyfin, Plex and local music",
-  "changes": "FruityMusic gets its own spot on the radio wheel without taking over The Vault",
+  "changes": "Open the in-game phone once after starting GTA VI to add FruityMusic to the radio wheel",
   "kind": "payload",
   "start": "game",
   "stop": "clean",

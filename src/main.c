@@ -1642,11 +1642,19 @@ int main(void) {
         fb_station_desc d = { .slug = "fruitymusic", .id = "main", .name = APP_NAME, .log = L,
                               .flags = FB_STATION_PAD | (strchr(g_skip, 'b') ? 0 : FB_STATION_BLANK_SONG) };
         int r = FB_STATION_NOGAME;
-        for (int k = 0; k < 40 && (r == FB_STATION_NOGAME || r == FB_STATION_BUSY); k++) {   // (up to 2 min: the game may not be in play yet)
-            if (k) for (int w = 0; w < 30; w++) { if (poll_cmd() == C_STOP) { L("stopped"); return 0; } usleep(100000); }
+        int prompted = 0;
+        while (r == FB_STATION_NOGAME || r == FB_STATION_BUSY) {
             r = fb_station_open(&d, &g_fbst);
-            if (r) L("station: not made: %s", fb_station_err(r));
+            if (r != FB_STATION_NOGAME && r != FB_STATION_BUSY) break;
+            if (!game_alive()) { L("game: gone while waiting for the radio"); return 0; }
+            if (!prompted) {
+                notify("Open the in-game phone once to add %s to the radio wheel", APP_NAME);
+                prompted = 1;
+            }
+            for (int w = 0; w < 30; w++) { if (poll_cmd() == C_STOP) { L("stopped"); return 0; } usleep(100000); }
+            if (!game_alive()) { L("game: gone while waiting for the radio"); return 0; }
         }
+        if (r) L("station: not made: %s", fb_station_err(r));
         fb_station_state ss;
         if (!r && !fb_station_state_get(g_fbst, &ss) && ss.object) {
             g_station = ss.object; g_kind = "own";

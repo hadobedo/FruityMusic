@@ -2,7 +2,7 @@
 
 ## 0.3.0
 
-- **FruityMusic now has its own spot on the radio wheel!** It no longer takes over The Vault
+- **FruityMusic now has its own spot on the radio wheel!** It no longer takes over The Vault. Open the in-game phone once after starting GTA VI and give it about a minute
 - Other stations keep their song titles and artists when you switch away from FruityMusic
 - Your music should pick up where you left off after an update or a game restart
 - MP3s without a length tag now show their duration

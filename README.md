@@ -28,9 +28,10 @@
    to port 9021 if you'd rather keep your PS5 offline.
 3. In the phone app, go to Library > Music sources > Sign in & manage. For local files, put MP3, FLAC, WAV or Ogg in
    `/data/fruitymusic/music/` or a `music/` folder on a USB drive.
-4. Tune the radio to FruityMusic, or press Play on the phone. With the radio wheel open, R2 / L2 skip and L3 shuffles.
+4. Open the in-game phone once each time you start GTA VI. Give FruityMusic about a minute to appear on the wheel.
+5. Tune the radio to FruityMusic, or press Play on the phone. With the radio wheel open, R2 / L2 skip and L3 shuffles.
 
-If you’re updating from 0.2.x, update both FruityMusic and FruityMusic radio in Installed. Give the station about a minute to appear after the game starts.
+If you’re updating from 0.2.x, update both FruityMusic and FruityMusic radio in Installed.
 
 ## Build
 
