@@ -5,3 +5,6 @@ scratch/
 phone/build/
 __pycache__/
 /build/
+experiments/haptics/viz/out/
+experiments/haptics/viz/hviz_dump
+tests/build/

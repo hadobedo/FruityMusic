@@ -21,6 +21,7 @@
 #include "../radio/passthru.h"
 #include "inject.h"
 #include "copy_clock.h"
+#include "copy_fade.h"
 #include "proto.h"
 #include "spk.h"
 
@@ -53,6 +54,9 @@ static uint32_t g_svc;   // the connected service's version (5: no SPK_STAT)
 void spk_padvol(int vol) { atomic_store(&g_padvol, vol); }
 int spk_version(void) { return g_fd >= 0 ? (int)g_svc : 0; }
 static int g_may_upgrade;   // replace an older service: only with no game running (injection pauses ShellUI)
+static double mono_now(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec + t.tv_nsec / 1e9; }
+// The car copy's timing (copy_clock.h): a model of the service's queue, kept by every message that changes it
+static struct copy_clock g_clock = { .step = 1.0 };
 static int msg(uint32_t type, uint32_t len, const void *data) {   // header and data in one send
     static uint8_t b[sizeof(struct spk_hdr) + 1024 * 4];
     struct spk_hdr h = { SPK_MAGIC, type, len };
@@ -61,6 +65,8 @@ static int msg(uint32_t type, uint32_t len, const void *data) {   // header and 
     memcpy(b, &h, n);
     if (data) { memcpy(b + n, data, len); n += len; }
     for (size_t o = 0; o < n; ) { ssize_t k = send(g_fd, b + o, n - o, MSG_NOSIGNAL); if (k <= 0) return -1; o += (size_t)k; }
+    if (type == SPK_PCM) copy_clock_sent(&g_clock, mono_now(), len / 4);
+    else if (type == SPK_FLUSH || (type == SPK_ROUTE && (int)len != g_route)) copy_clock_flushed(&g_clock);
     return 0;
 }
 static int buffer_level(uint32_t *frames) {
@@ -77,9 +83,7 @@ static int g_live;                                 // PCM went out since the las
 static long g_fin;                                 // frames into the fade-in (FADE: none running)
 static double g_sent_t = -1;                       // when PCM last went out (CLOCK_MONOTONIC s)
 static void drop(void) { if (g_fd >= 0) close(g_fd); g_fd = -1; pt_tvmute(0); g_route = -1; g_sent_vol = -1; g_sent_padvol = -1; g_sent_sync = -100000;
-                         g_live = 0; g_fin = 0; }
-
-static double mono_now(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec + t.tv_nsec / 1e9; }
+                         g_live = 0; g_fin = 0; copy_clock_flushed(&g_clock); }
 static float ramp(long i) { float x = (float)i / FADE; return x * x * (3 - 2 * x); }   // 0..1, smooth at both ends
 static void fade_in(int16_t *p, long n) {
     for (long i = 0; i < n && g_fin < FADE; i++, g_fin++) { float g = ramp(g_fin); p[2 * i] = (int16_t)(p[2 * i] * g); p[2 * i + 1] = (int16_t)(p[2 * i + 1] * g); }
@@ -107,6 +111,12 @@ static int drain(int delay) {
     return 0;
 }
 static int soft_stop(int delay) { return fade_tail() || drain(delay) ? -1 : 0; }
+static int silence(long n) {   // n frames of silence (the car copy is early); what comes next fades in
+    static const int16_t z[1024 * 2];
+    for (long k; n > 0; n -= k) { k = n < 1024 ? n : 1024; if (msg(SPK_PCM, (uint32_t)k * 4, z)) return -1; }
+    g_lastf[0] = g_lastf[1] = 0; g_live = 0; g_fin = 0; g_sent_t = mono_now();
+    return 0;
+}
 
 static int try_connect(void) {
     int s = socket(AF_INET, SOCK_STREAM, 0);
@@ -179,7 +189,10 @@ static void cap_put(const int16_t *b, long n) {
     g_capn = -1;
 }   // 0 the game's radio only, 1 on foot, 2 the car's copy
 static atomic_int g_hold;
+static struct copy_fade g_cf = { COPY_FADE_OUT, 0 };   // the car copy fading out as you get out (copy_fade.h)
+void kwrap_name(const char *name) __attribute__((weak));   // (kwrap.c: the console build only)
 static void *thread(void *arg) {
+    if (kwrap_name) kwrap_name("speaker");
     static int16_t buf[1024 * 2];
     double retry_at = 0;
     int last_mode = -1, primed = 0, stop = 0;
@@ -188,10 +201,10 @@ static void *thread(void *arg) {
     double duck_poll = 0, duck_seen = 0;
     float duck = 1.0f;
     int duck_active = 0;
-    struct copy_clock clock;
     long adjusted = 0;
     uint32_t lvl_min = ~0u, lvl_max = 0;
-    // The copy follows the game's mixer clock. Prime with the latest audio and keep that lead over the service's clock.
+    double due_next = 0, err_min = 0, err_max = 0, err_sum = 0; long err_n = 0; int realigns = 0, exact = 0;
+    // The car copy: each frame leaves the service's queue when the TV plays it, plus the user's offsets (copy_clock.h).
     while (!atomic_load(&g_quit)) {
         int st = pt_state(), ours = pt_ours(), paused = pt_paused();
         // in the car: the car stereo plays our station (a stereo stream and the radio on). Out of the car the game may keep
@@ -221,6 +234,16 @@ static void *thread(void *arg) {
             double tn = t1.tv_sec + t1.tv_nsec / 1e9;
             if (car) seen = tn;
             else if (!foot && want && pt_radio_on() && !gstop && last_mode == 2 && tn - seen < 0.6) car = 1;
+        }
+        {   // out of a car that plays ours on (a parked car; the game's radio off for a moment counts too): the car copy
+            // fades out over COPY_FADE_OUT (copy_fade.h), on the TV's timeline, instead of stopping; back in, back up
+            static double fo_t; struct timespec t3; clock_gettime(CLOCK_MONOTONIC, &t3);
+            double tn = t3.tv_sec + t3.tv_nsec / 1e9;
+            int can = ours && st != 0 && !paused && !pt_game_paused() && !(fo_t > 0 && tn - fo_t > 1.0);   // (1 s: it ran dry)
+            int was = g_cf.out, m = copy_fade_mode(&g_cf, last_mode, foot ? 1 : car ? 2 : 0, can);
+            if (g_cf.out && !was) { fo_t = tn; L("spk: out of the car: the controller copy fades out (%d ms)", COPY_FADE_OUT / 48); }
+            if (!g_cf.out) { if (was && m == 2) L("spk: back in the car: the controller copy back up"); fo_t = 0; }
+            car = m == 2;
         }
         int mode = foot ? 1 : car ? 2 : 0;
         int route = foot ? atomic_load(&g_out) : car ? SPK_PAD : 0;
@@ -260,7 +283,7 @@ static void *thread(void *arg) {
                 if (active != duck_active) L("spk: radio duck %.3f", duck);
                 duck_active = active;
             } else if (now - duck_seen >= 0.25) { duck = 1.0f; duck_active = 0; }
-            pt_duck((int)(duck * duck * 32768));   // our station on the TV: two more times the game's duck (about -18 dB in all)
+            pt_duck(32768);   // our station on the TV: only the game's own duck (as its stations; 0.3.0..0.3.x added two more)
             {   // diagnostics: what the duck reads (a change of 1 dB or of the reason; at most 400 lines)
                 static int lines, lwhy = -9; static float ldb = 999, lmed = -9;
                 int why; float db, med; game_radio_duck_info(&why, &db, &med);
@@ -284,15 +307,23 @@ static void *thread(void *arg) {
         // skip / an output setting: drop the service's ~1 s too (faded out first: the route may change right after)
         if (atomic_exchange(&g_flush, 0)) { primed = 0; if (soft_stop(1) || msg(SPK_FLUSH, 0, NULL)) { drop(); continue; } }
         if (route != g_route) { if (msg(SPK_ROUTE, (uint32_t)route, NULL)) { drop(); continue; } g_route = route; }
-        // the game ducks the TV radio about 6 dB under dialogue; music right in your hands (or our on-foot music) needs
-        // more than that to let the voices through: three times as deep (about -18 dB)
-        float dk = car && ours ? duck : duck * duck * duck;   // (the car copy of ours is taken after pt_duck: one more)
+        // the game ducks the TV radio about 6 dB under dialogue: the controller and our on-foot music dip the same, as
+        // the game's stations do (0.3.0 dipped them three times as deep, about -18 dB: much more than the game's radio)
+        float dk = duck;
         int vol = (int)((atomic_load(&g_vol) * 32768 / 100) * dk);
         if (vol != g_sent_vol) { if (msg(SPK_VOL, (uint32_t)vol, NULL)) { drop(); continue; } g_sent_vol = vol; }
         int pv = atomic_load(&g_padvol); pv = pv < 0 ? vol : (int)((pv * 32768 / 100) * dk);
         if (g_svc >= 7 && pv != g_sent_padvol) { if (msg(SPK_PADVOL, (uint32_t)pv, NULL)) { drop(); continue; } g_sent_padvol = pv; }
         int sync = atomic_load(&g_sync);
-        if (car) { int d = atomic_load(&g_carlead) + (ours ? atomic_load(&g_ourlead) : 0) - sync - (COPY_PRIME - 1536) / 48; sync = d < 0 ? 0 : d > 500 ? -500 : -d; }   // account for the buffer in the user's delay
+        // in the car the controller plays each frame `target` after the game's mixer took it: max(90, car_lead (+
+        // our_lead) - sync_ms + 32) ms, as when that was a 90 ms buffer plus the service's delay line. A service that
+        // reports its queue (v6) is timed by the queue alone; an older one gets the delay line as before.
+        double target = 0;
+        if (car) {
+            int ms = atomic_load(&g_carlead) + (ours ? atomic_load(&g_ourlead) : 0) - sync + COPY_PORT_MS, d = ms - COPY_PRIME / 48;
+            if (g_svc >= 6) { target = (d < 0 ? COPY_PRIME / 48 : d > 500 ? 500 + COPY_PRIME / 48 : ms) / 1000.0; sync = 0; }
+            else sync = d < 0 ? 0 : d > 500 ? -500 : -d;
+        }
         if (sync != g_sent_sync) { if (msg(SPK_SYNC, (uint32_t)(int32_t)sync, NULL)) { drop(); continue; } g_sent_sync = sync; }
         if (hold || pt_game_paused()) {   // nothing to play, the controller kept on: ~20 ms of silence queued (the service
             if (now - stall_q >= 0.01) {   // lets go of its ports after 3 s of running dry)
@@ -310,25 +341,25 @@ static void *thread(void *arg) {
         int gz = pt_game_paused();                     // the pause menu: stop now (drop the service's ~1 s), hold our
         if (gz != g_gz) { g_gz = gz; if (gz && (soft_stop(0) || msg(SPK_FLUSH, 0, NULL))) { drop(); continue; } }   // queue: the song resumes
         if (gz) { primed = 0; usleep(20000); continue; }                      // where it stopped
-        if (car) {
-            double t = now;
-            if (primed && pt_tee_avail() == 0 && t - last_in > 0.15) { primed = 0; if (soft_stop(0) || msg(SPK_FLUSH, 0, NULL)) { drop(); continue; } }
-            if (!primed) {
-                if (pt_tee_avail() < COPY_PRIME) { usleep(1000); continue; }
-                pt_tee_keep(COPY_PRIME); primed = 1; last_in = t; stat_t = t + 0.15;
-                copy_clock_reset(&clock);
-                L("spk: car copy primed (%d ms)", COPY_PRIME / 48);
-            }
-        }
-        if (car && primed && g_svc >= 6 && now - stat_t >= 0.1) {
-            stat_t = now; uint32_t lv = 0;
+        if (car && g_svc >= 6 && now - stat_t >= 0.05) {   // 20 times a second: where the service's queue is
+            uint32_t lv = 0; double t0 = mono_now(), e;
             if (buffer_level(&lv)) { drop(); continue; }
-            if (lv < lvl_min) lvl_min = lv; if (lv > lvl_max) lvl_max = lv;
-            copy_clock_level(&clock, lv);
-            if (now - log_t >= 30) {
-                L("spk: car copy buffer %u..%u ms (target %d ms), rate %+.0f ppm, adjusted %+.1f ms",
-                  lvl_min / 48, lvl_max / 48, COPY_PRIME / 48, (clock.step - 1.0) * 1e6, adjusted / 48.0);
-                log_t = now; lvl_min = ~0u; lvl_max = 0; adjusted = 0;
+            double t1 = mono_now();
+            stat_t = t1;
+            if (primed) {
+                if (lv < lvl_min) lvl_min = lv; if (lv > lvl_max) lvl_max = lv;
+                // (only while our audio is what's queued: after a ramp to silence the queue is ahead of it until the
+                // next realign) > 0: the controller is late
+                if (g_live && copy_clock_stat(&g_clock, (t0 + t1) / 2, lv, due_next, &e)) {
+                    e *= 1000; if (!err_n || e < err_min) err_min = e; if (!err_n || e > err_max) err_max = e; err_sum += e; err_n++;
+                }
+                if (now - log_t >= 30) {
+                    char tv[96] = "not measured";
+                    if (err_n) snprintf(tv, sizeof tv, "%+.1f..%+.1f ms (avg %+.1f)", err_min, err_max, err_sum / err_n);
+                    L("spk: car copy buffer %u..%u ms (target %d ms), rate %+.0f ppm, adjusted %+.1f ms, TV vs controller %s, realigned %d",
+                      lvl_min / 48, lvl_max / 48, (int)(target * 1000 + 0.5), g_clock.rate * 1e6, adjusted / 48.0, tv, realigns);
+                    log_t = now; lvl_min = ~0u; lvl_max = 0; adjusted = 0; err_n = 0; err_sum = 0; realigns = 0;
+                }
             }
         }
         // The direct feed can fill the service's entire ring. Keep its 100 ms startup buffer without
@@ -338,13 +369,16 @@ static void *thread(void *arg) {
             if (buffer_level(&buffered)) { drop(); continue; }
             if (buffered >= 4800) { fed_t = now; usleep(4000); continue; }
         }
-        long n = foot ? pt_take(buf, 1024) : pt_tee_take(buf, COPY_IN);
+        double due = 0;
+        long n = foot ? pt_take(buf, 1024) : pt_tee_take(buf, COPY_IN, &due);
         if (n <= 0) {
+            if (car && primed && now - last_in > 0.15) primed = 0;   // a gap (between clips): what comes next starts on time
             // no input (the game station's stream gone getting in / out of a car, a gap between our tracks): before the
             // service runs dry (it pads with silence: a cut), end what it holds with the ramp down
             if (g_live && now - fed_t > 0.02 && now - stall_q >= 0.005) {
                 stall_q = now; uint32_t lv = 0; int low;
-                if (g_svc >= 6) { if (buffer_level(&lv)) { drop(); continue; } low = lv < 1440; }   // under 30 ms left
+                // under 30 ms left (the car copy: 12 ms, as the ramp delays what comes next and that is then dropped)
+                if (g_svc >= 6) { if (buffer_level(&lv)) { drop(); continue; } low = lv < (car ? 600u : 1440u); }
                 else low = now - fed_t > 0.07;
                 if (low && fade_tail()) { drop(); continue; }
             }
@@ -354,13 +388,32 @@ static void *thread(void *arg) {
         if (car) last_in = now;
         int16_t *pcm = buf;
         if (car && g_svc >= 6) {
+            due += target;
+            // late or early by more than the servo should take on: line up at once. A start, or a jump in the game's
+            // timeline (a gap or overlap between clips: the game's audio cuts there too), lines up exactly, without a ramp
+            int jump = primed && fabs(due - due_next) > 0.002, lost = 0, moved = 0;
+            double thr = !primed || exact || jump ? COPY_EXACT : COPY_HARD;
+            for (int i = 0; i < 4 && n && !lost; i++, thr = COPY_EXACT) {
+                long a = copy_clock_align(&g_clock, mono_now(), due, thr);
+                exact = a != 0;   // (still off when this block is used up: the next one lines up exactly)
+                if (!a) break;
+                if (!moved++) realigns++;
+                if (g_live && !jump) lost = fade_tail();   // what plays fades out first (its ramp is 15 ms of queue), then line up again
+                else if (a > 0) lost = silence(a);
+                else { long k = -a < n ? -a : n; n -= k; due += k / COPY_RATE; memmove(buf, buf + 2 * k, (size_t)n * 4); }
+            }
+            if (lost) { drop(); continue; }
+            due_next = due + n / COPY_RATE;
+            if (!n) continue;
+            if (!primed) { primed = 1; g_clock.started = 0; L("spk: car copy primed (%.0f ms)", (due - now) * 1000); }
             static int16_t rs[1024 * 2];
-            long m = copy_clock_pcm(&clock, buf, n, rs);
+            long m = copy_clock_pcm(&g_clock, buf, n, rs);
             adjusted += n - m;
             n = m; pcm = rs;
             if (!n) continue;
         }
         last_msg = now;
+        if (car) copy_fade_apply(&g_cf, pcm, n);
         fade_in(pcm, n);
         if (car) cap_put(pcm, n);
         if (msg(SPK_PCM, (uint32_t)n * 4, pcm)) { L("spk: lost the speaker service (%d)", errno); drop(); pt_divert(0); continue; }

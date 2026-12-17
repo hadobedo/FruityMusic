@@ -6,7 +6,8 @@ Pages (FruitBasket 0.2.0: 13 of them; page n is index n, app.c P_*): tabs 0 Now 
 with phone_page), 11 an album (its tracks), 12 the same from an artist (so Back goes there); 7 About.
 Values (app.c):
   INT(4): the transport glyph: bit 0 a game station, bit 1 playing (0/1 Play, 2 Pause, 3 Stop); INT(5): the shuffle button (now_playing);
-  INT(6): bit 0 station shuffle on, bit 1 separate on-foot / vehicle volume, bit 2 headphones muffle (Settings)
+  INT(6): bit 0 station shuffle on, bit 1 separate on-foot / vehicle volume, bit 2 headphones muffle, bit 3 HD Haptics
+          vehicle only (Settings)
   INT(0) / INT(1): the track's elapsed / length ms; length 0 (a game station: always) hides the bar and times
   INT(2) (STATE): bit 0 playing, 1 shuffle, 2 Triangle opens us, 3 the home screen widget, 4 radio on foot, 5 the controller in
          the car, 6 pocket radio, 7 the car: the controller alone (7 without 5: the car Off)
@@ -177,8 +178,8 @@ app = App(name='FruityMusic', slug='fruityfish', glyph='NOTIFICATION_HEADPHONES'
           title=' ', header_style='WIDGET_HEADER_TEXT', header_color=INK, header_bg=CELL, background=lambda n: BG if n == NOW else BG,
           header_items=nav_items, footer_items=tab_bar, footer_height=TAB_H, tab_hotkey=len(TABS),
           about=ABOUT, credits=CREDITS, credits_color=GRAY, no_credits=(NOW,),
-          parents=PARENTS, version='0.3.0',
-          changes='FruityMusic gets its own spot on the radio wheel. Update the radio too',
+          parents=PARENTS, version='0.4.0',
+          changes='Turn on HD Haptics in Settings for your music and game stations. Update the radio too',
           requires=[('FruityMusic radio', 'github.com/hadobedo/FruityMusic')],
           depends=['fruityfish_radio'],   # the radio payload (repo/fruitymusic.json: ../FruityMusic). Slugs kept from 0.1: installs update in place
           description="The music player Rockstar should've made... Radio control, on foot, DualSense, Jellyfin, Plex")   # (stores keep 95 characters)
@@ -345,16 +346,20 @@ def switch_cell(name, text_, ev, on, sep=True, static=None):
     return cell('CELL_' + name, text_, sep=sep, behaviors=[focusable(), selectable(event(ev)), adjustable(ev)], extra=[sw])
 def hop_cell():
     """Station shuffle: on a game station, a new station when each song ends (Now Playing's shuffle button turns it off / on)."""
-    sw = switch('SwHop', lambda: bind_alpha(INT(6), {v: 100 for v in range(8) if v & 1}, default=0), on_color=ACCENT, lp=LP(96, 56, ha='HALIGN_RIGHT', va='VALIGN_CENTER', m=(0, 0, X, 0)))
+    sw = switch('SwHop', lambda: bind_alpha(INT(6), {v: 100 for v in range(16) if v & 1}, default=0), on_color=ACCENT, lp=LP(96, 56, ha='HALIGN_RIGHT', va='VALIGN_CENTER', m=(0, 0, X, 0)))
     return cell('CELL_Hop', 'Station shuffle', behaviors=[focusable(), selectable(event('FF_HOP')), adjustable('FF_HOP')], extra=[sw],
                 sub_binding=bind_text(TEXT(7)))
 def split_cell():
     """Separate on-foot and vehicle volume (INT(6) bit 1): Now Playing's Volume pill is the level of where you are."""
-    sw = switch('SwSplit', lambda: bind_alpha(INT(6), {v: 100 for v in range(8) if v & 2}, default=0), on_color=ACCENT, lp=LP(96, 56, ha='HALIGN_RIGHT', va='VALIGN_CENTER', m=(0, 0, X, 0)))
+    sw = switch('SwSplit', lambda: bind_alpha(INT(6), {v: 100 for v in range(16) if v & 2}, default=0), on_color=ACCENT, lp=LP(96, 56, ha='HALIGN_RIGHT', va='VALIGN_CENTER', m=(0, 0, X, 0)))
     return cell('CELL_SplitVol', 'Separate vehicle volume', behaviors=[focusable(), selectable(event('FF_SPLITVOL')), adjustable('FF_SPLITVOL')], extra=[sw])
+def hapveh_cell():
+    """HD Haptics, vehicle only (INT(6) bit 3; off by default): only from vehicles' radios, fading as you walk away."""
+    sw = switch('SwHapVeh', lambda: bind_alpha(INT(6), {v: 100 for v in range(16) if v & 8}, default=0), on_color=ACCENT, lp=LP(96, 56, ha='HALIGN_RIGHT', va='VALIGN_CENTER', m=(0, 0, X, 0)))
+    return cell('CELL_HapVeh', 'Haptics only from vehicles', behaviors=[focusable(), selectable(event('FF_HAPVEH')), adjustable('FF_HAPVEH')], extra=[sw])
 def muffle_cell():
     """The game's headphones muffle the world while its radio plays on foot (INT(6) bit 2; off by default)."""
-    sw = switch('SwMuffle', lambda: bind_alpha(INT(6), {v: 100 for v in range(8) if v & 4}, default=0), on_color=ACCENT, lp=LP(96, 56, ha='HALIGN_RIGHT', va='VALIGN_CENTER', m=(0, 0, X, 0)))
+    sw = switch('SwMuffle', lambda: bind_alpha(INT(6), {v: 100 for v in range(16) if v & 4}, default=0), on_color=ACCENT, lp=LP(96, 56, ha='HALIGN_RIGHT', va='VALIGN_CENTER', m=(0, 0, X, 0)))
     return cell('CELL_Muffle', 'Headphones muffle the game', sep=False, behaviors=[focusable(), selectable(event('FF_MUFFLE')), adjustable('FF_MUFFLE')], extra=[sw])
 # Where it plays: the value box holds the longest choice ("TV + Controller" is ~380 wide at pt(17): a 300 box cut it to
 # "TV + Contro..."). Between the title and the keys there's room for ~360, so these values are a size smaller.
@@ -370,7 +375,7 @@ def car_row():
     return cstep('CarOut', 'FF_PADCAR', 'In a vehicle', vw=OUT_VW, size=OUT_SIZE, minus='‹', plus='›', extra=labels)
 @app.page(SETTINGS)
 def settings():
-    volume = [split_cell()]
+    volume = [cstep('Bass', 'FF_BASS', 'HD Haptics', binding=bind_text(TEXT(4))), hair('RECT_BassSep'), hapveh_cell(), split_cell()]
     plays = [cstep('FootOut', 'FF_FOOTOUT', 'On foot', binding=bind_text(TEXT(5)), vw=OUT_VW, size=OUT_SIZE, minus='‹', plus='›'),
              hair('RECT_Sep'), car_row(), hair('RECT_Sep'), muffle_cell()]
     app_rows = [switch_cell('Triangle', 'Triangle opens FruityMusic', 'FF_TRIANGLE', TRI_ON),
@@ -380,7 +385,7 @@ def settings():
     about = [cell('CELL_Sources', 'Music sources', chevron=True, behaviors=[focusable(), selectable(goto(SOURCES))], sub_binding=bind_text(TEXT(2))),
              cell('CELL_About', 'About FruityMusic', value='v' + app.version, chevron=True, sep=False, behaviors=[focusable(), selectable(goto(ui.ABOUT))])]
     return stack('STACK_Settings', [header('Where the music plays'), group('Plays', plays), header('Volume'), group('Volume', volume),
-                                    footnote('Now Playing\'s Volume is the level of where you are, on foot or in a vehicle. The TV and controller volume and the controller delay are in FruitBasket: Credits & Settings > App audio.'),
+                                    footnote('With On foot Off, your music keeps playing from the car you got out of, like a game station. Now Playing\'s Volume is the level of where you are, on foot or in a vehicle. HD Haptics works with your music and game stations. With Haptics only from vehicles, you should feel it only from a car\'s radio, fading as you walk away. TV and controller volume and delay are in FruitBasket > Settings.'),
                                     header('App'), group('App', app_rows),
                                     header('FruityMusic'), group('About', about)], LP(), padding=0)
 

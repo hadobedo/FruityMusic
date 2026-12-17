@@ -50,7 +50,12 @@ static void *serve(void *arg) {
         if (!strcmp(b, "np")) snprintf(r, sizeof r, "%s", R_NP);
         else if (!strcmp(b, "gs")) snprintf(r, sizeof r, "%s", R_GS);
         else if (!strcmp(b, "stations")) snprintf(r, sizeof r, "%s", R_ST);
-        else snprintf(r, sizeof r, "ok");
+        else {
+            static int bass;
+            if (!strncmp(b, "haptics ", 8)) bass = atoi(b + 8);   // ("haptics off": 0)
+            if (!strcmp(b, "spk")) snprintf(r, sizeof r, "foot 1 out tv padcar 0 vol 60 sync 0 svc 1 carlead 0 pocket 1 mode 0 radio 1 veh 0 media 7 split 0 mf -1 mc -1 overall 10 pad 0 psvc 1 muffle 0 car 1 live 0 bass %d", bass);
+            else snprintf(r, sizeof r, "ok");
+        }
         pthread_mutex_unlock(&mu);
         sendto(s, r, strlen(r), 0, (struct sockaddr *)&from, fl);
     }
@@ -151,6 +156,17 @@ int main(void) {
     radio(NULL, "61000 214000 Flash FM\tA Very Long Song Title Indeed\tSomebody", WHEEL);   // (cut to the row)
     radio_page();
     CHECK(strstr(T[3], "\xe2\x80\xa6") != NULL, "list, long song not cut: '%s'", T[3]);
+
+    g_page = P_SETTINGS; speaker_poll(); page_texts();
+    CHECK(!strcmp(T[4], "Off"), "bass initially off: %s", T[4]);
+    app_event(EV_FF_BASS);
+    CHECK(asked("haptics 20") && !strcmp(T[4], "20%"), "bass up: %s", T[4]);
+    app_event(EV_FF_BASS | PHONE_EV_LEFT);
+    CHECK(asked("haptics off") && !strcmp(T[4], "Off"), "bass down: %s", T[4]);
+    app_event(EV_FF_BASS | PHONE_EV_LEFT);
+    CHECK(!strcmp(T[4], "100%"), "bass left wrap: %s", T[4]);
+    app_event(EV_FF_BASS);
+    CHECK(!strcmp(T[4], "Off"), "bass right wrap: %s", T[4]);
 
     printf("phone_gs_test: %s (%d failed)\n", fails ? "FAILED" : "all checks passed", fails);
     return fails != 0;

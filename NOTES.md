@@ -107,6 +107,14 @@ The rest:
   - decoder commit 0xB8AB13..0xB8AB40: +0x134 header present, +0x138 header, header +4 = (w + n) % [d+0x10C] +
     header +0xC, header +8 += n; ring base +0x100 at 0xB8AC35. Ring size 30,720 and commit cadence: our docs'
     live probes.
+  - the decoder writes past the write position itself, so our audio can't go in ahead of a commit (`late.h`): when the
+    free space `[d+0x10C] - [hdr+8]` is over its threshold (0xB8A9FB..0xB8AA13) it hands the ring from header +4 on,
+    as two spans capped by that free space (0xB8AC1F..0xB8AC94, base [d+0x100] at 0xB8AC35), to a decode request
+    (import stub call 0x9366E00 at 0xB8ACB9; the job goes in d +0x7960 + i*0x28). Once the job's state (+0x30) is 3
+    (0xB8AA5D), the byte count from +0x7974 (0xB8AA95) goes through 0xB8B150 (rdi = d+0x100) and is committed
+    (0xB8AB13..0xB8AB40). Committed bytes are already in place; anything past header +4 can be decoded over.
+  - right after a commit about 142 ms is queued with 80 ms chunks (radio-cut-1.log, "ahead" on new streams), so a
+    chunk is played ~64 ms after its commit: every chunk has to be replaced within that (passthru.c's writer).
 - **Radio mix gain** (`game_radio_duck`, PS5 code and local 1.0.2.1 `audio.rpf` metadata):
   - `audio.rpf` category metadata at archive offset `0x35000` puts `0x9B60B77E` under `radio` (`0x6E24E5B7`).
     That branch's default volume is +2 dB, with −9 dB for radio, 0 dB for music, −3 dB for the music slider and
@@ -146,6 +154,97 @@ The rest:
   - The hook replaces only the call at `0x979660`. For our forced power without the item, or our own station
     playing through the speaker service, it takes that same stop branch. Emitter `+0x1C0` is the playing station
     (`0x1243BC5` compares it with the requested station). Game stations with headphones equipped use the stock mix.
+- **HD Haptics** (`game_haptics_hook`, `src/radio/hapcave.s`; static RE on eboot.elf, nothing checked on a console yet):
+  - The audio device is `[0xEBBB860]`: allocated (0x3D170 bytes) and stored at `0x459D85B..0x459D87B`, its constructor
+    `0x459D8A0` sets vtable `0xA795D20`. Slot +0x88 (`0xA795DA8`) = `0x87870B0`, the per-grain submit; +0x90 = the
+    AudioOut2 setup `0x8785720` (`sceAudioOut2Initialize`, `ContextCreate` into dev +0x3CE18, `UserCreate(0xFF)`, the
+    main port at 0x8785883); slot +0x40 (`0xA795D60` = `0x58FC60`) returns "haptics port valid and connected".
+  - The audio thread `0x45579C0` puts its stack buffers in the device: +0x3CD60 (0x800), +0x3CD80 (0x3000),
+    +0x3CD48 (0x400), +0x3CD40 (0x9000), +0x3CD58 (0x400), **+0x3CD50 (0x800 = 256 frames x 2 ch x float)**
+    (`0x45579F6..0x4557A78`). It calls the per-user port setup `0x8785F60` at `0x4557E11` with rdi = dev +0x3CE18,
+    and `sceAudioOut2ContextPush` at `0x4557D92`.
+  - `0x8785F60`: `sceAudioOut2PortCreate(ctx, {6, 0x200, 48000, 0} from 0x9EAFA60, &[obj+0x118])` at `0x8785FD7`
+    (user from `sceAudioOut2UserCreate` at `0x8785FF3`), then type 6 at obj +0x138 and 2 at obj +0x134
+    (`0x8786001` / `0x878600A`). obj = dev +0x3CE18, so the port is **dev +0x3CF30**. The pad speaker's
+    `sceAudioOutOpen(user, 4, 0, 256, 48000, 3)` is the next function (`0x87860C9`).
+  - `0x48DAF23..0x48DAF51`: `sceAudioOut2PortGetState` on dev +0x3CF30 sets dev +0x3D125 (state bit 2 and a
+    non-zero second word: a device on the port). The same for the pad speaker port dev +0x3CF08 -> +0x3D124.
+  - The submix: `0x31DB450` makes it from the string "PadHaptics" (`0xA05012E`) with 2 channels and stores its index,
+    (pointer - [dev+0x18]) / 0x820, at u16 `0xEBA7DC8` (`0x31DB497`). "%s" with 36 channels (`0x31DB300`) is the
+    object bed at `0xEBA7DC2`.
+  - In the submit (`0x87870B0`, AudioOut2 branch from `0x8787193`): submix = [dev+0x18] + u16 [0xEBA7DC8] * 0x820;
+    if it exists, dev +0x3D125 is set and the port isn't -1 (`0x8787365..0x8787377`), its +0x670 / +0x678 channel
+    buffers are clamped to -1..1 (constants `0xA07B0AC` = -1.0, `0xA07A2DC` = 1.0) and interleaved into
+    [dev+0x3CD50] (`0x87873E1..0x878744F`); paused or not available: that grain is zeroed (`0x87873A5` / `0x87873C8`).
+    Then `sceAudioOut2PortSetAttributes(port, attrs, n)`: dev +0x3CF08 with [dev+0x3CD48] (the pad speaker, mono,
+    `0x878761D`), **dev +0x3CF30 with [dev+0x3CD50] at `0x87876A3`**, dev +0x3CEE0 (the main port, `0x8787735`), 36
+    object ports (`0x87877EA`), then `sceAudioOut2ContextAdvance` (`0x8787811`). Attribute = {u32 id, u64 value
+    pointer, u64 size}; id 0 / size 8 / value = &grain pointer is the PCM (`0x8787629..0x8787643`).
+  - The hooked word: `0x87876A0` = `44 89 F2 E8 68 F8 BD 00` (mov edx, r14d; call `0x9366F10`, the import stub of
+    `sceAudioOut2PortSetAttributes`, NID `8XTArSPyWHk`, GOT `0xA7EA540`). The call is the 5 bytes at +3, inside one
+    aligned 8-byte word.
+  - Why type 6 is the actuators: stereo float at 48 kHz in 256-frame grains from a submix named PadHaptics, per user,
+    next to the pad speaker; community emulators (KytyPS5, AnyPS5) also call AudioOut2 type 6 vibration. Not yet seen
+    on a console: the hook logs the live port, its submit rate and the game's own peak on it (`haptics: check`).
+- **HD Haptics, vehicle only** (`game_haptics_vsense`, static RE on eboot.elf; nothing checked on a console yet). No
+  per-emitter final (distance and occlusion) volume was found: the attenuation happens in the audio engine per voice,
+  past what static reads could settle. So the gain is a documented approximation, built from the game's own pieces:
+  - The radio emitter's priority, vehicle vtable `0xA750FA0` slot +0x50 = `0x79EFE0`: 10 when the emitter's vehicle
+    (`[E+0x3E8]`, `0x79EFE9`) is the player's (`[0xE0EBCE0]`, `0x79EFF9`), 5 with `E+0x3D5` set, else the squared
+    distance to the nearest listener decides: 2 (4 with entity info +0x41 set) under 400 (20 m, `0x79F15D` against
+    `0xA07B0CC` = 400.0), 1 beyond.
+  - Listeners (the same function, under the lock `0xB1AC070` at `0x79F056`): group 0 is used when the f32 at
+    `0xD173630` is > 1e-5 (`0x79F05B`, constant `0xA07DFFC`), u32 count `0xD172830` (`0x79F075`), vec4 positions at
+    `0xD1725C0 + 0x1B0 + i * 0x80`, i < 8 (`0x79F088..0x79F0C6`). Group 1: weight `0xD174690`, count `0xD173890`,
+    positions `0xD1725C0 + 0x1210 + i * 0x80` (`0x79F0DF..0x79F141`). The minimum over both groups is the distance.
+  - Emitter position, slot +0x48 = `0x2C15E90` (inlined at `0x79F02A`): with a vehicle, the 16 bytes at entity +0x70
+    are x, y, z floats plus two s16 cells (bytes 12 and 14) times 32 m added to x and y (`vpshufb` mask `0x9EAAED0`,
+    scale `0x9EABB80` = {32, 32, 0, 0}); without one, the vec4 at `E+0x3F0` (`0x2C15EBD`).
+  - A station's emitters: cap +0x358, count +0x35C, u64 data +0x360 (the retune appends the emitter at
+    `0x1243AE5..0x1243B8B`). Our station (your music) or the tuned game station gives the vehicles playing it
+    (vtable `0xA750FA0`, on byte +0x3D7, playing +0x1C0 = that station).
+  - The emitter's own level: f32 `E+0x3B8`, linear, 1 = full. Sound setup turns it into dB with `6.0206 * log2`
+    (`0x124468E..0x12446EE`, constants `0xA07D538`, floor -100 dB at `0xA07C984`) plus the dB at `E+0x3A0`. The retune
+    starts a fade (`+0x3B0` = 2.0) when it is under 1.0 (`0x1243BBA..0x1243BDD`, constant `0xA07A2DC` = 1.0).
+  - The game's in-world radio level is `game_radio_duck`'s (see Radio mix gain above), read with its own cache.
+  - The gain: in your vehicle with its radio on (`in_vehicle`, `veh_emitter`, on byte), 1. On foot, the nearest
+    vehicle playing the station: 1 up to 2.5 m, then 2.5 / d (-6 dB per doubling), times a smoothstep from 12 m to
+    nothing at 20 m (the priority's "close" radius). Both times that emitter's `+0x3B8` (0..1) and the in-world
+    radio level (at most 1). No occlusion. A gain change ramps over 150 ms in the ring writer; vehicle only off is
+    gain 1, which leaves every sample as before. Console check: `haptics: vehicle gain` lines (on foot: the distance,
+    the count of vehicles playing it, the fade and the game's level) and `haptics` (stats) end with the gain now.
+- **Getting out of a vehicle: its radio** (`game_parked`, static RE on the dump; the console log radio-foot-1 agrees):
+  - The radio update copies `[PLAYER_VEH]` (`0xE0EBCE0`, read at `0x6C8C82`) into R_VEH (+0xF98) every frame through
+    `0xC79890` (`0x6C8CED..0x6C8CF3`; it stores rsi at `0xC79A0E`). So **R_VEH is 0 on foot**, not the last vehicle:
+    `veh_emitter` finds nothing once you are out (`game_prearm`'s on-foot branch can't reach a parked car).
+  - On the frame you get out (`[PLAYER_VEH]` 0, R_VEH still the old car: `0x6CA836..0x6CA8E1`) it finds that car's
+    radio component (`0x6E24E5B7`, pool `0xB194E20`, emitter = slot +0x70) and calls its vtable slot +0x60
+    (`0x6CA933`; vehicle vtable `0xA750FA0` +0x60 = `0x3D1D300`: true when `[E+0x1C8]` is set and its sound handle at
+    +0xC is live, `0xAFC510`). True: nothing. False: an off request through `0x1B3A420` (`0x6CA969`): the request
+    block has power 2, list +0x2C0 value 2, priority 4, owner -1 at +0x20 (16 bytes from `0x9EB1660`) and flags 0x19
+    (no clear), which reaches the power insert `0x3647A00` at `0x1B3A659`; then `0x6C4CC0` drops E from a list at
+    `0xB1D9BD0`. So **the game turns the car's radio off only when it is not playing a sound**; a car playing our
+    station is left on, as GTA does for its own stations. In radio-foot-1.log the car you left was seen still on and
+    playing ours 2.4 m away right after getting out (`haptics: vehicle gain` at [60904.796] and [60926.776]); the
+    "nothing playing" after it was our own pause (the haptics source goes off), not the car.
+  - `game_parked` remembers the car's emitter while you are in it, and on foot checks it by that pointer: vtable,
+    entity (+0x3E8) unchanged, on byte, +0x1C0 / +0x1D0 still our station, and still among the station's emitters
+    (+0x35C / +0x360). In the first 2 s it turns that off request (top power entry `{2, t, -1, 4}`) back to on if the
+    game posted it anyway; `game_restore` puts it back to off.
+  - The on-foot radio's own off on that path is a separate request: `0x6CAB90..0x6CB1BD` posts `{2, -1, -1, 0}`
+    (`0x9EB8C70`, clear) to the ped emitter (the `on[1] value 2 owner ffffffff prio 0` entry in the logs).
+- **Our station's stream changing hands** (console logs, no code site; `handover.h`): radio-parked-3.log [62287..62289],
+  walking away from the parked car (7 -> 11 m), and the in-car clip changes before it. The pair (+0xA20) that held the
+  stream we fed is cleared (the stream is gone at the next 10 Hz pass, "stream -1"); about 50 ms later the station's
+  next request shows up in another pair, often two at once (slots 0 and 3, then 1 and 0: the streaming slots 454 / 455
+  take turns). Its player is found 62..149 ms after that ("waits for slot index": no player with the slot index in
+  the pool yet) with a decoder that has committed nothing ("play 0 write 0"), so no decoder position is carried over:
+  every new stream starts at 0. The old passthru then took it only at the next 10 Hz pass (up to 100 ms more), left
+  what the game committed into it before that (the copied station's own audio) and dropped the frames the old one
+  was given but never played. Not settled: whether it is the copied station's clip sequence or the car's emitter
+  requested again by distance (a slot also appeared walking back at 8.8 -> 7.0 m without a change), and whether the
+  old voice plays out its ring or is cut. The new log lines say which ("let go ... followed while it plays out",
+  "(let go) done", "handover ... the old one is gone / plays out / stopped", "plays: gap N ms").
 - **Station +0x20..+0x38 = track objects** (data only): hdump1, station 0x10300a02d0 (= radio +0xF68): its track
   +0x20 = 0x11514c7090 owns two radio +0xA20 pairs. No code site found.
 - **The Vault = 0x914C61B6** (data): our station dump (st1) and the RageForge catalog.

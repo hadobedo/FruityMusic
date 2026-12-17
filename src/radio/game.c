@@ -20,6 +20,8 @@
 #include "game.h"
 #include <fbcode.h>
 #include "cover.h"
+#include "haptics.h"
+#include "hapcave.h"
 #include "../config.h"
 
 #define GAME_TITLE   "PPSA38500"
@@ -75,7 +77,7 @@ static uint64_t data_ptr(uint32_t off);
 
 static game_log_fn L;
 // attach steps to leave out (radio.txt skip=, for finding a crash): b song-line blank, l label, i picture (main.c),
-// m TV mute, L the wheel icons' load
+// m TV mute, L the wheel icons' load, h the haptics hook
 char g_skip[8];
 static pid_t g_pid = -1;
 static uint64_t g_radio, g_station;
@@ -227,12 +229,16 @@ static uint64_t station_asset(uint64_t st) { return st ? r64(st + ST_ASSET) : 0;
 void game_station_set(uint64_t st) { g_station = st; }
 
 int game_mute_hook(int on);
+int game_haptics_hook(int on);
 static void foot_unhook(void);
 static void wheel_gate_out(void);
 int game_car_power(int on);
+static void parked_restore(void);
 void game_restore(void) {   // on stop: what we changed in the game back (the station itself: fb_station_close)
     game_car_power(1);   // the vehicle's radio as the game had it
+    parked_restore();    // a parked car's radio we kept on: off again, as the game wanted it when you got out
     game_mute_hook(0);
+    game_haptics_hook(0);
     wheel_gate_out();
     foot_unhook();
 }
@@ -847,40 +853,48 @@ static uint64_t media_mix_gain(int radio_index) {
     return 0;
 }
 
-// Speaker thread only. Refresh the addresses when the game rebuilds its mixer.
-static int g_duck_why; static float g_duck_db, g_duck_media;   // diagnostics: game_radio_duck_info
+// One caller per cache (the speaker thread: game_radio_duck; HD Haptics' vehicle only: haptics_duck). Refresh the
+// addresses when the game rebuilds its mixer.
+static int g_duck_why; static float g_duck_db, g_duck_media;   // diagnostics (the speaker's): game_radio_duck_info
 void game_radio_duck_info(int *why, float *db, float *media) { *why = g_duck_why; *db = g_duck_db; *media = g_duck_media; }
+struct duck_cache { uint64_t radio_db, media_gain; double refreshed; int why; float db, media; };
+static int radio_duck(struct duck_cache *c, float *gain);
 int game_radio_duck(float *gain) {
-    static uint64_t radio_db, media_gain;
-    static double refreshed;
+    static struct duck_cache c;
+    int r = radio_duck(&c, gain);
+    g_duck_why = c.why; g_duck_db = c.db; g_duck_media = c.media;
+    return r;
+}
+static int haptics_duck(float *gain) { static struct duck_cache c; return radio_duck(&c, gain); }
+static int radio_duck(struct duck_cache *c, float *gain) {
     double now = now_s();
-    if (now - refreshed >= 1.0) {
-        refreshed = now;
-        radio_db = media_gain = 0;
+    if (now - c->refreshed >= 1.0) {
+        c->refreshed = now;
+        c->radio_db = c->media_gain = 0;
         uint64_t cat = r64(RADIO_MIX_CAT), levels = r64(MIX_CAT_LEVELS);
         uint32_t n = r32(MIX_CAT_COUNT);
         int16_t ids[2];   // parent (radio), in-world radio category
         if (!cat || !levels || r32(cat + 0xd4) != 0x9b60b77eu || rd(cat + 0x108, ids, sizeof ids) ||
-            ids[0] < 0 || ids[1] < 0 || (uint32_t)ids[0] >= n || (uint32_t)ids[1] >= n) { g_duck_why = 1; return -1; }
-        radio_db = levels + ids[1] * 0x70ull;
-        media_gain = media_mix_gain(ids[0]);
+            ids[0] < 0 || ids[1] < 0 || (uint32_t)ids[0] >= n || (uint32_t)ids[1] >= n) { c->why = 1; return -1; }
+        c->radio_db = levels + ids[1] * 0x70ull;
+        c->media_gain = media_mix_gain(ids[0]);
     }
     float db, media = 1.0f;
-    if (!radio_db || rd(radio_db, &db, sizeof db) || !(db >= -200.0f && db <= 40.0f)) { g_duck_why = 2; return -1; }
+    if (!c->radio_db || rd(c->radio_db, &db, sizeof db) || !(db >= -200.0f && db <= 40.0f)) { c->why = 2; return -1; }
 
-    if (media_gain) {
-        if (rd(media_gain, &media, sizeof media) || !(media > 0.00001f && media <= 1.0f)) { g_duck_why = 3; return -1; }
-        g_duck_media = media;
-    } else if (r32(LVL_MEDIA) != 10 || r32(LVL_OVERALL) != 10) { g_duck_why = 4; g_duck_media = -1; return -1; }
-    g_duck_why = 0;
+    if (c->media_gain) {
+        if (rd(c->media_gain, &media, sizeof media) || !(media > 0.00001f && media <= 1.0f)) { c->why = 3; return -1; }
+        c->media = media;
+    } else if (r32(LVL_MEDIA) != 10 || r32(LVL_OVERALL) != 10) { c->why = 4; c->media = -1; return -1; }
+    c->why = 0;
     // The in-world category and its parents total -17 dB before any mix patches. The speaker's
     // existing trim and volume settings cover the nominal level and the sliders.
     // +0x4C: the dialogue duck in dB (console catwatch 2026-12-15: 0 at rest, ramps to about -6 while a character
     // talks and back over ~2 s; the same on the in-world radio category's children)
     float duck_db = 0;
-    if (rd(radio_db + 0x4c, &duck_db, sizeof duck_db) || !(duck_db >= -100.0f && duck_db <= 0.5f)) duck_db = 0;
+    if (rd(c->radio_db + 0x4c, &duck_db, sizeof duck_db) || !(duck_db >= -100.0f && duck_db <= 0.5f)) duck_db = 0;
     if (duck_db > 0) duck_db = 0;
-    g_duck_db = duck_db;
+    c->db = duck_db;
     *gain = fminf(1.0f, powf(10.0f, (db + 17.0f) / 20.0f) / media) * powf(10.0f, duck_db / 20.0f);
     return 0;
 }
@@ -1270,6 +1284,177 @@ void game_foot_mix_restore(void) {
         !code_rw(FOOT_MIX_CALL, (void *)foot_mix_orig, sizeof cur, 1)) L("foot mix: guard out");
 }
 
+// ---- HD Haptics: our waveform added into the game's own PadHaptics output ----
+// The audio device ([HAP_DEV], vtable 0xA795D20) submits each 256-frame grain in 0x87870B0 (vtable +0x88). With
+// AudioOut2 on (dev +0x3D155 = 1) it interleaves the "PadHaptics" submix's two channel buffers (+0x670 / +0x678 of
+// submix [dev+0x18] + u16 [HAP_SUBMIX] * 0x820; the submix is made at 0x31DB450 from the string "PadHaptics",
+// 2 channels) into the stereo float grain [dev+0x3CD50] clamped to -1..1 (0x87873E1..0x878744F), then hands it to
+// the port [dev+0x3CF30] with sceAudioOut2PortSetAttributes at 0x87876A3. That port is the one 0x8785F60 creates per
+// user with sceAudioOut2PortCreate {type 6, 0x200, 48000} (0x8785FD7), next to the pad speaker's sceAudioOutOpen
+// (type 4, 0x87860C9); its "connected" byte is dev +0x3D125 (0x48DAF51, from sceAudioOut2PortGetState).
+// The call at 0x87876A3 goes to a cave (src/radio/hapcave.s) that adds our ring (haptics.c fills it) into the grain,
+// using only the headroom the game's own waveform leaves, then jumps to the import. One aligned 8-byte write puts it
+// in or out (the word 0x87876A0: mov edx, r14d; call rel32).
+#define HAP_SITE     0x87876A0ull   // (game fact: 44 89 F2 = mov edx, r14d; E8 rel32 at +3 = the PadHaptics port's SetAttributes)
+#define HAP_CALL     (HAP_SITE + 3)
+#define HAP_STUB     0x9366F10ull   // (game fact: sceAudioOut2PortSetAttributes' import stub, NID 8XTArSPyWHk)
+#define HAP_DEV      0xEBBB860ull   // (game fact: [ ] = the audio device, set at 0x459D87B; 0x3D170 bytes)
+#define HAP_SUBMIX   0xEBA7DC8ull   // (game fact: u16 the PadHaptics submix's index, stored at 0x31DB497)
+#define DEV_AO2      0x3D155u       // u8 1: AudioOut2 output (set at 0x87858ED)
+#define DEV_HPORT    0x3CF30u       // u64 the haptics port (-1: none)
+#define DEV_HCONN    0x3D125u       // u8 the port has a device
+#define DEV_HPCM     0x3CD50u       // u64 the grain (a 0x800-byte buffer on the audio thread's stack, 0x4557A78)
+#define DEV_HTYPE    0x3CF50u       // u16 6 once created (0x8786001)
+#define DEV_HCH      0x3CF4Cu       // u32 2 once created (0x878600A)
+#define HAP_CAVE     cave_at(6, "fruitymusic.haptics", HAP_TPL_N, HAP_CALL)
+static const uint8_t HAP_ORIG[8] = { 0x44, 0x89, 0xF2, 0xE8, 0x68, 0xF8, 0xBD, 0x00 };
+static _Atomic uint64_t g_hap_ring;   // the ring while the hook is in (the haptics thread reads it)
+static uint64_t g_hap_cave;
+static uint64_t hap_data(void) {   // the ring (phoned's data space, its own tag: a ring doesn't fit fruitymusic.data)
+    static uint64_t at; static pid_t pid = -1; static double fail_t;
+    if (g_pid <= 0) return 0;
+    if (pid == g_pid && at) return at;
+    if (pid == g_pid && now_s() - fail_t < 10) return 0;
+    int st = 0; uint64_t a = fb_data_alloc("fruitymusic.hapring", HAP_BYTES, &st);
+    if (a && fb_game_pid() && fb_game_pid() != g_pid) { L("haptics: data space: game changed"); return 0; }
+    pid = g_pid; at = a;
+    if (a) L("data space: fruitymusic.hapring at %llx (%u bytes)", (unsigned long long)a, HAP_BYTES);
+    else { fail_t = now_s(); L("haptics: data space: %s", fb_code_err(st)); }
+    return a;
+}
+uint64_t game_haptics_ring(void) { return g_hap_ring; }
+int game_haptics_io(uint32_t off, void *buf, uint32_t n, int write) {
+    uint64_t r = g_hap_ring;
+    if (!r || off + n > HAP_BYTES) return -1;
+    return write ? wr(r + off, buf, n) : rd(r + off, buf, n);
+}
+int game_haptics_dev(hap_dev *d) {   // the game's haptics output as it is now (for the log): 0 ok
+    memset(d, 0, sizeof *d); d->submix = -1;
+    if (!(d->dev = r64(HAP_DEV))) return -1;
+    uint16_t idx = 0xFFFF;
+    if (rd(d->dev + DEV_AO2, &d->ao2, 1) || rd(d->dev + DEV_HCONN, &d->conn, 1) || rd(d->dev + DEV_HPORT, &d->port, 8) ||
+        rd(d->dev + DEV_HPCM, &d->pcm, 8) || rd(d->dev + DEV_HTYPE, &d->type, 2) || rd(d->dev + DEV_HCH, &d->ch, 4) ||
+        rd(HAP_SUBMIX, &idx, 2) || rd(d->dev + 0x14, &d->subs, 4)) return -1;
+    d->submix = (int16_t)idx;
+    return 0;
+}
+int game_haptics_hook(int on) {   // 0 ok (in / out), -1 not done
+    uint8_t cur[8], jmp[8];
+    if (code_rw(HAP_SITE, cur, 8, 0)) { L("haptics: call site unreadable: %s", on ? "not hooked" : "left as it is"); return -1; }
+    if (!on) {
+        uint64_t r = g_hap_ring;
+        if (r) { uint32_t z = 0; wr(r, &z, 4); }   // (the ring off first: a grain in flight goes out untouched)
+        g_hap_ring = 0;
+        if (!g_hap_cave) return 0;
+        int32_t rel = (int32_t)(g_hap_cave - (HAP_CALL + 5));
+        memcpy(jmp, HAP_ORIG, 4); memcpy(jmp + 4, &rel, 4);
+        if (!memcmp(cur, jmp, 8)) {
+            if (code_rw(HAP_SITE, (void *)HAP_ORIG, 8, 1) || code_rw(HAP_SITE, cur, 8, 0) || memcmp(cur, HAP_ORIG, 8)) { L("haptics: restore failed"); return -1; }
+            L("haptics: hook out (call %llx back to the game's)", (unsigned long long)HAP_CALL);
+        } else if (memcmp(cur, HAP_ORIG, 8)) L("haptics: the call at %llx isn't ours any more: left alone", (unsigned long long)HAP_CALL);
+        return 0;
+    }
+    if (strchr(g_skip, 'h')) { static int said; if (!said++) L("haptics: left out (skip=h)"); return -1; }
+    if (memcmp(cur, HAP_ORIG, 4)) {   // (not mov edx, r14d; call: another game build, or someone else's patch)
+        L("haptics: unexpected bytes at %llx (%02x %02x %02x %02x %02x %02x %02x %02x): not hooked", (unsigned long long)HAP_SITE,
+          cur[0], cur[1], cur[2], cur[3], cur[4], cur[5], cur[6], cur[7]);
+        return -1;
+    }
+    uint64_t ring = hap_data(), cave = HAP_CAVE;
+    if (!ring || !cave) { L("haptics: no %s space: not hooked", ring ? "code" : "data"); return -1; }
+    int64_t rel64 = (int64_t)cave - (int64_t)(HAP_CALL + 5);
+    if (rel64 != (int32_t)rel64) { L("haptics: cave %llx out of call reach: not hooked", (unsigned long long)cave); return -1; }
+    int32_t rel = (int32_t)rel64;
+    memcpy(jmp, HAP_ORIG, 4); memcpy(jmp + 4, &rel, 4);
+    if (memcmp(cur, HAP_ORIG, 8) && memcmp(cur, jmp, 8)) {   // the call goes somewhere else: someone else's hook
+        int32_t r; memcpy(&r, cur + 4, 4);
+        L("haptics: the call at %llx goes to %llx (someone else's): not hooked", (unsigned long long)HAP_CALL, (unsigned long long)(HAP_CALL + 5 + r));
+        return -1;
+    }
+    uint8_t code[HAP_TPL_N], have[HAP_TPL_N];
+    hap_code(code, ring, HAP_STUB);
+    if (code_rw(cave, have, sizeof have, 0)) { L("haptics: cave block unreadable"); return -1; }
+    if (memcmp(have, code, sizeof code)) {
+        if (!blk_free(have, sizeof have)) { L("haptics: cave block holds something else: not hooked"); return -1; }
+        if (code_rw(cave, code, sizeof code, 1) || code_rw(cave, have, sizeof have, 0) || memcmp(have, code, sizeof have)) { L("haptics: cave write failed"); return -1; }
+    }
+    uint32_t hdr[3];   // ring off, nothing queued (at the cave's read position: an earlier run's cave may still be reading)
+    if (rd(ring, hdr, sizeof hdr)) { L("haptics: ring unreadable"); return -1; }
+    hdr[0] = 0; hdr[1] = hdr[2];
+    if (wr(ring, hdr, 8)) { L("haptics: ring unwritable"); return -1; }
+    if (memcmp(cur, jmp, 8) && (code_rw(HAP_SITE, jmp, 8, 1) || code_rw(HAP_SITE, cur, 8, 0) || memcmp(cur, jmp, 8))) { L("haptics: call write failed"); return -1; }
+    g_hap_cave = cave; g_hap_ring = ring;
+    char port[200]; haptics_port_text(port, sizeof port);
+    L("haptics: hook in (call %llx -> cave %llx, %u bytes; ring %llx, %u frames) - %s", (unsigned long long)HAP_CALL, (unsigned long long)cave,
+      HAP_TPL_N, (unsigned long long)ring, HAP_RING_N, port);
+    return 0;
+}
+
+// HD Haptics, vehicle only: where the vehicle radios playing the haptics' station are (NOTES.md: "HD Haptics, vehicle
+// only"). Plain reads, the game's own pieces: the listeners and the emitter position as the radio emitter's priority
+// (0x79EFE0) uses them, the station's emitter list (0x1243AE5..0x1243B8B), the emitter's own fade (0x124468E).
+#define LST_BASE     0xD1725C0ull   // (game fact: lea at 0x79F088 / 0x79F103)
+#define LST0_W       0xD173630ull   // f32 group 0's weight: used when > 1e-5 (0x79F05B)
+#define LST0_N       0xD172830ull   // u32 its count (0x79F075; at most 8 used, 0x79F095)
+#define LST0_POS     (LST_BASE + 0x1B0)    // vec4 positions, stride 0x80 (0x79F0A0)
+#define LST1_W       0xD174690ull   // group 1 (0x79F0DF / 0x79F0F9 / 0x79F11B)
+#define LST1_N       0xD173890ull
+#define LST1_POS     (LST_BASE + 0x1210)
+#define EM_ENTITY    0x3E8u         // u64 the vehicle (0x79EFE9)
+#define EM_POS       0x3F0u         // vec4 the position with no entity (0x2C15EBD)
+#define EM_FADE      0x3B8u         // f32 the radio's own linear level, 1 = full (0x124468E, 0x1243BD1)
+#define ST_EM_N      0x35Cu         // u32 a station's emitters (listeners): count, u64 data at +0x360 (0x1243B8B)
+#define ST_EM        0x360u
+static int fin(float x) { return x > -1e30f && x < 1e30f; }   // (false for NaN and inf; the SDK's isfinite warns)
+static int em_pos(uint64_t E, float p[3]) {   // the emitter's world position, as vfunc +0x48 (0x2C15E90): 0 ok
+    uint64_t ent = r64(E + EM_ENTITY); uint8_t b[16];
+    if (rd(ent ? ent + 0x70 : E + EM_POS, b, 16)) return -1;
+    memcpy(p, b, 12);
+    if (ent) { int16_t sx, sy; memcpy(&sx, b + 12, 2); memcpy(&sy, b + 14, 2); p[0] += 32.0f * sx; p[1] += 32.0f * sy; }   // (packed: 32 m cells)
+    return fin(p[0]) && fin(p[1]) && fin(p[2]) ? 0 : -1;
+}
+static float listener_d2(const float p[3]) {   // squared distance to the nearest listener (0x79F05B..0x79F143); < 0 none
+    static const struct { uint64_t w, n, pos; } G[2] = { { LST0_W, LST0_N, LST0_POS }, { LST1_W, LST1_N, LST1_POS } };
+    float best = -1;
+    for (int g = 0; g < 2; g++) {
+        float w = 0; uint32_t n = r32(G[g].n);
+        if (rd(G[g].w, &w, 4) || !(w > 1e-5f)) continue;
+        for (uint32_t i = 0; i < n && i < 8; i++) {
+            float l[4]; if (rd(G[g].pos + i * 0x80ull, l, 16)) break;
+            float dx = p[0] - l[0], dy = p[1] - l[1], dz = p[2] - l[2], d2 = dx * dx + dy * dy + dz * dz;
+            if (fin(d2) && (best < 0 || d2 < best)) best = d2;
+        }
+    }
+    return best;
+}
+static float em_fade(uint64_t E) { float f = 1; if (rd(E + EM_FADE, &f, 4) || !(f >= 0 && f <= 4)) f = 1; return f; }
+int game_haptics_vsense(int source, hap_vsense *s) {
+    s->in_car = 0; s->dist = -1; s->fade = 1; s->duck = -1; s->cars = 0;
+    if (!g_radio) return -1;
+    float duck; if (!haptics_duck(&duck)) s->duck = duck;
+    uint8_t on = 0;
+    if (in_vehicle()) {   // your vehicle: its radio (the player's radio, which is what the haptics follow)
+        uint64_t V = veh_emitter(0);
+        if (V && !rd(V + EM_ON, &on, 1) && on) { s->in_car = 1; s->cars = 1; s->fade = em_fade(V); }
+        return 0;
+    }
+    // on foot: the vehicles among the emitters playing the station the haptics follow
+    uint64_t st = source == HAPTICS_STATION ? game_tuned() : source == HAPTICS_LIBRARY ? g_station : 0;
+    uint32_t n = st ? r32(st + ST_EM_N) : 0; uint64_t list = n ? r64(st + ST_EM) : 0, em[64];
+    if (!list || n > 64 || rd(list, em, n * 8ull)) return 0;
+    float best = -1;
+    for (uint32_t i = 0; i < n; i++) {
+        uint64_t E = em[i]; float p[3];
+        if (!E || r64(E) != EM_VEH_VT || rd(E + EM_ON, &on, 1) || !on || r64(E + EM_PLAYING) != st || em_pos(E, p)) continue;
+        float d2 = listener_d2(p);
+        if (d2 < 0) continue;
+        s->cars++;
+        if (best < 0 || d2 < best) { best = d2; s->fade = em_fade(E); }
+    }
+    if (best >= 0) s->dist = sqrtf(best);
+    return 0;
+}
+
 // ---- the on-foot station wheel without headphones ----
 // The engine's action builder 0x637E6D0 adds the on-foot radio actions (0x585C293B wheel: hold d-pad left
 // INPUT_PLAYER_MENU; 0x07C46049 on/off; 0xE6C15332 next station) only when the local ped's component 7 holds
@@ -1534,6 +1719,79 @@ int game_car_power(int on) {   // 0: the player's vehicle's radio off (0 = off a
     uint8_t eon = 1; rd(V + EM_ON, &eon, 1);
     L("vehicle radio: not off within 200 ms (on %u)", eon);
     return -4;
+}
+
+// ---- the car you got out of keeps playing our station (Settings "On foot" Off) ----
+// Getting out, the game's radio update (0x6C8C82 [PLAYER_VEH] = 0 -> 0x6CA836) looks up the radio of the vehicle you
+// were in (R_VEH, still the old one) and asks it (vtable slot +0x60 = 0x3D1D300: [E+0x1C8] and its sound handle live,
+// 0xAFC510) whether it is playing a sound. Only when it is not does it post an off request (0x6CA93E..0x6CA969: power
+// 2, owner -1, priority 4 from 0x9EB1660, into 0x1B3A420 -> the power insert 0x3647A00 at 0x1B3A659). A car audibly
+// playing our station is left on. Then R_VEH follows [PLAYER_VEH] (0xC79890 at 0x6C8CF3), so it is 0 on foot: the
+// car's radio is remembered while you are in it (game_parked_arm) and checked by that pointer afterwards.
+// If the off request was posted anyway (no live sound at that moment), it is turned back to on in the first 2 s
+// (game_parked), and put back to off on stop (parked_restore).
+static struct { uint64_t E, ent, st; double t0, t_arm; } g_pk;
+static struct { uint64_t E, data; uint32_t id[3]; } g_pk_keep;
+static int st_lists(uint64_t st, uint64_t E) {   // E among the station's emitters (0x1243B8B): 1 yes, 0 no, -1 unreadable
+    uint32_t n = r32(st + ST_EM_N); uint64_t list = n ? r64(st + ST_EM) : 0, em[64];
+    if (!n) return 0;
+    if (!list || n > 64 || rd(list, em, n * 8ull)) return -1;
+    for (uint32_t i = 0; i < n; i++) if (em[i] == E) return 1;
+    return 0;
+}
+int game_parked_arm(uint64_t st) {   // in a vehicle: its radio remembered when it plays st (1), else forgotten (0)
+    // getting out, the game's own state flips first (it says "not in a vehicle", the player's tuned station goes, the
+    // car's flags move) a few hundred ms before we see you're out: the car remembered in the last 1.5 s stays
+    // remembered, so the exit itself can't make us forget it
+    int keep = g_pk.E && g_pk.st == st && now_s() - g_pk.t_arm < 1.5;
+    if (!g_radio || !st || !in_vehicle()) return keep;
+    uint64_t V = veh_emitter(0); uint8_t on = 0;
+    if (!V || r64(V) != EM_VEH_VT || rd(V + EM_ON, &on, 1) || !on || r64(V + EM_PLAYING) != st) {
+        if (keep) return 1;
+        g_pk.E = 0; return 0;
+    }
+    g_pk.E = V; g_pk.ent = r64(V + EM_ENTITY); g_pk.st = st; g_pk.t0 = 0; g_pk.t_arm = now_s();
+    return 1;
+}
+void game_parked_drop(void) { g_pk.E = 0; }
+int game_parked_same(void) {   // in a vehicle: it is the one remembered (1)
+    return g_radio && g_pk.E && in_vehicle() && veh_emitter(0) == g_pk.E;
+}
+static void parked_keep(uint64_t E) {   // the game's exit off request (see above) turned back to on, once per car
+    struct { uint32_t cap, count; uint64_t data; } h; uint32_t e[5];
+    if (g_pk_keep.E == E || rd(E + EM_ON_LIST, &h, sizeof h) || !h.data || !h.count || h.count > 64 || rd(h.data, e, sizeof e)) return;
+    if (e[0] != 2 || e[2] != 0xFFFFFFFFu || e[3] != 4) return;   // not {off, t, owner -1, priority 4}: not the exit request
+    uint32_t one = 1;
+    if (wr(h.data, &one, 4) || r64(E + EM_ON_LIST + 8) != h.data) return;
+    g_pk_keep.E = E; g_pk_keep.data = h.data; memcpy(g_pk_keep.id, e + 1, 12);
+    L("parked car: the game turned its radio off as you got out (E %llx): turned back on", (unsigned long long)E);
+}
+static void parked_restore(void) {
+    uint64_t E = g_pk_keep.E; g_pk_keep.E = 0; g_pk.E = 0;
+    if (!E || !g_pid) return;
+    struct { uint32_t cap, count; uint64_t data; } h; uint32_t e[5], off = 2;
+    if (r64(E) != EM_VEH_VT || rd(E + EM_ON_LIST, &h, sizeof h) || h.data != g_pk_keep.data || !h.count || h.count > 64 ||
+        rd(h.data, e, sizeof e) || e[0] != 1 || memcmp(e + 1, g_pk_keep.id, 12)) return;   // (gone, or the game moved on)
+    if (!wr(h.data, &off, 4)) L("parked car: its radio off again (as the game had it when you got out)");
+}
+// On foot: the remembered car's radio. 1 plays st, 0 its radio is off, -1 gone (the car despawned or its radio left the
+// station's emitters), -2 retuned, -3 none remembered. *dist: metres to it (the game's nearest listener), -1 unknown.
+int game_parked(uint64_t st, float *dist) {
+    if (dist) *dist = -1;
+    uint64_t E = g_pk.E;
+    if (!g_radio || !E || !st || st != g_pk.st) return -3;
+    if (r64(E) != EM_VEH_VT || r64(E + EM_ENTITY) != g_pk.ent) return -1;
+    double t = now_s();
+    if (!g_pk.t0) g_pk.t0 = t;
+    if (t - g_pk.t0 < 2) parked_keep(E);
+    uint8_t on = 0; if (rd(E + EM_ON, &on, 1)) return -1;
+    uint64_t pl = r64(E + EM_PLAYING), w = r64(E + EM_WANTED);
+    if ((pl && pl != st) || (w && w != st)) return -2;
+    if (!on) return 0;
+    if (st_lists(st, E) == 0) return -1;
+    float p[3];
+    if (dist && !em_pos(E, p)) { float d2 = listener_d2(p); if (d2 >= 0) *dist = sqrtf(d2); }
+    return 1;
 }
 
 // ---- the wheel's icons loaded without the wheel (scratch/icon-load-re.md) ----

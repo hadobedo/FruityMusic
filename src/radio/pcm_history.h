@@ -44,3 +44,14 @@ static inline uint32_t pcm_recall(const struct pcm_history *h, uint64_t pos, uin
     if (len > a) memcpy(pcm + a, h->pcm, len - a);
     return len;
 }
+
+// Write over part of what is remembered (a stream filled again from its play position): first is kept, so what was
+// played before pos can still be copied. Not joined to what is there: as pcm_remember.
+static inline void pcm_patch(struct pcm_history *h, uint64_t pos, const uint8_t *pcm, uint32_t n) {
+    if (pos < h->first || pos > h->end || h->end == h->first) { pcm_remember(h, pos, pcm, n); return; }
+    uint64_t end = h->end > pos + n ? h->end : pos + n, first = h->first;
+    h->end = pos;   // (pcm_remember joins at end: first stays)
+    pcm_remember(h, pos, pcm, n);
+    h->first = first; h->end = end;
+    if (h->end - h->first > HISTORY) h->first = h->end - HISTORY;
+}

@@ -5,11 +5,13 @@
 #ifndef APP_NAME
 #define APP_NAME "FruityMusic"          // the Makefile passes -DAPP_NAME from its APP_NAME variable
 #endif
-#define APP_VERSION "0.3.0"
+#define APP_VERSION "0.4.0"
 
 // Console paths. FruitBasket installs the ELF to /data/fruitbasket/apps/fruityfish_radio/. The data folder was
 // /data/fruityfish in 0.1 and /data/gta6-fm before it: the first one found is moved here at start (OLD_DATA_DIRS).
+#ifndef DATA_DIR                          // (the offline test: a folder of its own)
 #define DATA_DIR      "/data/fruitymusic"
+#endif
 #define OLD_DATA_DIRS { "/data/fruityfish", "/data/gta6-fm" }
 #define CFG_RADIO     DATA_DIR "/radio.txt"      // shuffle=, track_notify=, ...
 #define CFG_JELLYFIN  DATA_DIR "/jellyfin.txt"   // url=, api_key=, user=, playlist=, parent_id=, genre=, limit=

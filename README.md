@@ -28,8 +28,12 @@
    to port 9021 if you'd rather keep your PS5 offline.
 3. In the phone app, go to Library > Music sources > Sign in & manage. For local files, put MP3, FLAC, WAV or Ogg in
    `/data/fruitymusic/music/` or a `music/` folder on a USB drive.
-4. Open the in-game phone once each time you start GTA VI. Give FruityMusic about a minute to appear on the wheel.
+4. Give FruityMusic a minute or two to appear on the wheel. On FruitBasket 0.3.1, open the in-game phone once each time you start GTA VI.
 5. Tune the radio to FruityMusic, or press Play on the phone. With the radio wheel open, R2 / L2 skip and L3 shuffles.
+
+In **Settings → HD Haptics**, use Left or Right to set how strongly the controller's haptics follow the bass and kicks. It starts off and works with both your music and GTA VI stations. Turn on **Haptics only from vehicles** to feel it only from a car's radio, like its speakers: it should be full strength in your car with the radio on and fade as you walk away from a car that's playing it. Update both the phone app and radio to use it.
+
+With **Settings → On foot** set to Off, your music keeps playing from the car you get out of, like the game's own stations do. Walk away and it should fade out, and FruityMusic pauses once you can't hear the car any more (or it drives off, or someone changes its station). Get back in and it's still on FruityMusic.
 
 If you’re updating from 0.2.x, update both FruityMusic and FruityMusic radio in Installed.
 

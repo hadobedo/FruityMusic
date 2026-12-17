@@ -1,16 +1,48 @@
 # Changelog
 
+## 0.4.0
+
+- **HD Haptics!** It replaces the bass rumble from 0.3.0 and is off by default. Turn it on in Settings (20% to 100%) and your DualSense should rumble along with the bass and kicks of the radio, your music and GTA VI's stations, on top of the game's own haptics. Other music in the world doesn't count. Turn on **Haptics only from vehicles** to feel it only from a car's radio, fading as you walk away
+- With On foot set to Off, your music now keeps playing from the parked car when you get out, fading as you walk away
+- With [FruitBasket 0.3.2](https://github.com/hadobedo/FruitBasket/releases/tag/v0.3.2), FruityMusic should join the radio wheel without you opening the phone
+- Picking a song that won't play now shows a note instead of quietly playing a different one
+
+### Fixed
+
+- Your music stuttering or cutting out for a split second on the car radio
+- A song you picked sometimes switching to a different one by itself
+- Songs you added to your server again not playing until you hit refresh
+- Picking an album or artist right after a refresh sometimes playing the wrong one
+- Your music dipping much lower under dialogue than the game's stations. It now dips the same amount
+
+### Added in v0.3.0 (missed in its notes)
+
+- Riding as a passenger works. Before, the on-foot radio played on top of the car's
+- No more on-foot music while you sit in a car with its radio off
+- Jellyfin songs no longer start over when they're reopened part-way
+
+### Added in v0.2.8 (missed in its notes)
+
+- Station shuffle no longer jumps away from a station as soon as its first song title loads
+
 ## 0.3.0
 
 - **FruityMusic now has its own spot on the radio wheel!** It no longer takes over The Vault. Open the in-game phone once after starting GTA VI and give it about a minute
 - Other stations keep their song titles and artists when you switch away from FruityMusic
 - Your music should pick up where you left off after an update or a game restart
+- **Your controller now rumbles to the bass of your music**, on by default
+- Your music now dips under dialogue
+- Riding as a passenger works. Before, the on-foot radio played on top of the car's
+- No more on-foot music while you sit in a car with its radio off
+- Jellyfin songs no longer start over when they're reopened part-way
 - MP3s without a length tag now show their duration
+- Needs [FruitBasket 0.3.1](https://github.com/hadobedo/FruitBasket/releases/tag/v0.3.1). Update both FruityMusic and FruityMusic radio
 
 ## 0.2.8
 
 - The Radio tab now shows the song and artist under the station you’re listening to
 - Fixed Now Playing and the home screen widget showing your paused music instead of the in-game radio when switching stations. For the widget artwork fix, update [FruitBasket](https://github.com/hadobedo/FruitBasket/releases/tag/v0.3.1) to 0.3.1
+- Station shuffle no longer jumps away from a station as soon as its first song title loads
 
 ## 0.2.7
 
@@ -28,6 +60,7 @@
 
 - **The TV and controller volume and the controller delay moved to FruitBasket's App audio page!** One place for FruityMusic and every app with sound. Needs FruitBasket 0.2.8
 - Your music keeps playing when apps like Gully Bird play sounds
+- Your old controller delay and volume don't carry over: set them again on the App audio page
 
 ## 0.2.3
 

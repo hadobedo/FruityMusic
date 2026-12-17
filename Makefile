@@ -25,6 +25,7 @@ SRCS    := src/main.c \
            src/sources/sources.c src/sources/jellyfin.c src/sources/plex.c src/sources/local.c \
            src/sources/decode.c src/sources/tags.c src/sources/httpio.c \
            src/radio/passthru.c src/radio/game.c src/radio/cover.c src/radio/kwrap.c src/radio/rumble.c \
+           src/radio/haptics.c src/radio/hwave.c \
            src/spk/spk.c src/spk/inject.c src/spk/blob.S
 # our station on the radio wheel: the SDK's station library (shared with other FruitBasket apps' stations)
 include $(FRUITBASKET)/sdk/station.mk
@@ -41,13 +42,56 @@ LIBS    := -lSceNet -lSceSsl -lSceHttp -lkernel_sys -lpthread -lkernel
 all: $(OUT)
 
 HOST_CC ?= cc
-check: build/radio_audio_test build/speaker_test
+# (set before check: its prerequisites are read as the Makefile is)
+NASM := $(shell command -v nasm 2>/dev/null)
+check: build/handover_test build/radio_audio_test build/copy_sync_test build/speaker_test build/rumble_test build/haptics_test build/player_test build/parked_test build/passthru_stall_test $(if $(NASM),build/hapcave.bin)
+	./build/player_test
+	./build/parked_test
+	./build/haptics_test $(if $(NASM),build/hapcave.bin)
+	./build/rumble_test
 	./build/speaker_test
 	./build/radio_audio_test
+	./build/copy_sync_test
+	./build/handover_test
+	./build/passthru_stall_test
+
+build/rumble_test: tests/rumble.c src/radio/rumble.c src/radio/rumble.h src/radio/game.h src/radio/rumble_detect.h
+	mkdir -p build
+	$(HOST_CC) -std=gnu11 -O2 -Wall -Wextra -Werror -o $@ tests/rumble.c src/radio/rumble.c -lm -pthread
+
+# the player (src/main.c) against a fake music server: picked songs that won't open (tests/player.c)
+build/player_test: tests/player.c tests/player_stubs.c src/main.c $(wildcard src/*.h src/*/*.h) Makefile
+	mkdir -p build
+	$(HOST_CC) -std=gnu11 -O1 -Wall -Wextra -Wno-unused-parameter -Wno-misleading-indentation -Wno-format-truncation -Werror \
+		-DFM_TEST -DAPP_NAME='"$(APP_NAME)"' -DDATA_DIR='"build/player_data"' -Isrc -I$(FRUITBASKET)/sdk/runtime \
+		-o $@ tests/player.c tests/player_stubs.c -lm -pthread
+
+# on foot Off, out of a car playing FruityMusic: the parked car keeps playing it (src/parked.h)
+build/parked_test: tests/parked.c src/parked.h
+	mkdir -p build
+	$(HOST_CC) -std=gnu11 -O2 -Wall -Wextra -Werror -o $@ $<
 
 build/radio_audio_test: tests/radio_audio.c src/radio/pcm_history.h src/spk/copy_clock.h
 	mkdir -p build
 	$(HOST_CC) -std=c11 -O2 -Wall -Wextra -Werror -o $@ $<
+
+# our station's sound moving to a new stream, getting out of the car, the controller copy fading out (simulated rings)
+build/handover_test: tests/handover.c src/radio/handover.h src/spk/copy_fade.h
+	mkdir -p build
+	$(HOST_CC) -std=c11 -O2 -Wall -Wextra -Werror -o $@ $< -lm
+
+# the radio feed as built for the console (passthru.c, kwrap.c) against a fake game in real time: loop stalls of up to
+# 100 ms on the follower never make a replacement late; the same stalls forced on the writer are counted as heard (~15 s)
+build/passthru_stall_test: tests/passthru_stall.c src/radio/passthru.c src/radio/kwrap.c $(wildcard src/radio/*.h) src/config.h tests/stub/ps5/kernel.h
+	mkdir -p build
+	$(HOST_CC) -std=gnu11 -O2 -Wall -Wextra -Wno-unused-parameter -Wno-misleading-indentation -Wno-format-truncation -Werror \
+		-DPT_TEST -DDATA_DIR='"build"' -Itests/stub -o $@ tests/passthru_stall.c src/radio/passthru.c src/radio/kwrap.c \
+		$(WRAP) -lm -pthread
+
+# the car copy against the TV: bursty game delivery, clip changes and a drifting controller clock (8 hours included)
+build/copy_sync_test: tests/copy_sync.c src/radio/play_clock.h src/spk/copy_clock.h
+	mkdir -p build
+	$(HOST_CC) -std=c11 -O2 -Wall -Wextra -Werror -o $@ $< -lm
 
 $(OUT): $(SRCS) $(HDRS) $(SPK_ELF) Makefile
 	$(CC) $(CFLAGS) -I$(FRUITBASKET)/sdk/runtime -DSPK_ELF='"$(SPK_ELF)"' -o $@ $(SRCS) $(WRAP) $(LIBS)
@@ -67,3 +111,12 @@ clean:
 build/speaker_test: tests/speaker.c src/spk/mix.h src/spk/proto.h
 	mkdir -p build
 	$(HOST_CC) -std=c11 -O2 -Wall -Wextra -Werror -o $@ $<
+
+# HD Haptics: the cave's bytes run on this PC (x86-64 with AVX, like the PS5) against a fake grain; the writer against
+# a fake ring. With nasm installed the template is also checked against its source (src/radio/hapcave.s).
+build/haptics_test: tests/haptics.c src/radio/haptics.c src/radio/haptics.h src/radio/hapcave.h src/radio/hwave.c src/radio/hwave.h src/radio/rumble.c src/radio/rumble_detect.h
+	mkdir -p build
+	$(HOST_CC) -std=gnu11 -O2 -ffp-contract=off -Wall -Wextra -Werror -o $@ tests/haptics.c src/radio/haptics.c src/radio/hwave.c src/radio/rumble.c -lm -pthread
+build/hapcave.bin: src/radio/hapcave.s
+	mkdir -p build
+	$(NASM) -f bin -o $@ $<

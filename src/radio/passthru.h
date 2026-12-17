@@ -15,6 +15,9 @@ void pt_flush(void);                                           // drop queued au
 void pt_pause(int on);                                         // paused: the station's own audio plays
 int  pt_active(void);                                          // 1 while a target station stream is being fed
 void pt_only(uint64_t station);                                // feed only this station (0: whatever is tuned)
+// on foot, a parked car plays our station (or the car you are getting out of does): its stream stays ours whatever the
+// player's own radio does meanwhile (off for a moment, the on-foot radio on another station); paused, it gets silence
+void pt_keep(int on);
 // For the speaker service (spk/): 2 = the car's stereo stream is fed, 1 = a parked car's mono stream, 0 = none
 int  pt_state(void);
 int  pt_ours(void);                                            // 1 while our station is the target (not tuned away)
@@ -24,9 +27,10 @@ int  pt_paused(void);
 void pt_divert(int on);                                        // on: pt_take() drains the queue, the game gets silence
 long pt_take(int16_t *out, long frames);                       // diverted only; frames taken
 void pt_tee(int on);                                           // on: keep a copy of what the game is given
-long pt_tee_take(int16_t *out, long frames);
+// due: when the game's mixer took the first frame (CLOCK_MONOTONIC s; the TV plays it a fixed time later). The frames
+// returned are back to back in the game's timeline: a block ends where it jumps.
+long pt_tee_take(int16_t *out, long frames, double *due);
 long pt_tee_avail(void);                                       // frames in the tee
-void pt_tee_keep(long frames);                                 // drop all but the newest `frames`
 void pt_dump(void);                                            // log every stream (diagnostics)
 int  pt_game_paused(void);                                     // 1 while the game's pause menu is open
 int  pt_game_car(void);                                        // 1 while the car plays one of the game's stations (stereo):

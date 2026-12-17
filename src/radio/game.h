@@ -33,6 +33,8 @@ int   game_mute_hook(int on);          // the TV mute hook in (1) / out (0): 0 o
 uint64_t game_mute_list_addr(void);
 #define GAME_MUTE_DECODERS 10
 int   game_mute_write(const uint64_t *list);   // GAME_MUTE_DECODERS decoder pointers, zero-filled (0 ok)
+// HD Haptics: our ring added into the game's PadHaptics output (haptics.c fills the ring). In (1) / out (0): 0 ok.
+int   game_haptics_hook(int on);
 int   game_station_now(char *station, size_t sn, char *title, size_t tn, char *artist, size_t an, int *el_ms, int *len_ms);
 // A game station's wheel art as 256x256 BC7 (the pocket radio's picture): 0 its live icon, 1 the copy saved when it
 // was last loaded (DATA_DIR/icons), -1 none. game_icon_cache_tick (~1 s, self-limited) saves the loaded ones.
@@ -46,12 +48,19 @@ uint64_t game_car_station(void);   // in a vehicle: the station its radio wants 
 int   game_foot_adopt(void);   // on foot: the game wheel's newer pick taken over as ours (1)
 int   game_overall_set(int v);   // the game's Overall level 0..10 (0 ok)
 int   game_car_power(int on);   // 0: the vehicle's radio off, and silent (0 ok); 1: given back as the game had it
+// Settings "On foot" Off, out of a car playing our station: that car keeps playing it. game_parked_arm (in a vehicle,
+// a few times a second): remembers its radio when it plays st (1). game_parked (on foot): 1 it plays st, 0 its radio is
+// off, -1 gone, -2 retuned, -3 none remembered; *dist in metres (-1 unknown). game_parked_same: in that car again.
+int   game_parked_arm(uint64_t st);
+int   game_parked(uint64_t st, float *dist);
+int   game_parked_same(void);
+void  game_parked_drop(void);
 int   game_prearm(uint64_t st, int veh);   // the radio not in use pre-tuned to st (1 written, 0 already there)
 int   game_follow(uint64_t st, int veh);
 void  game_icon_stat(void);   // diagnostics: the wheel rows' icons (loaded or not) and our icon requests
 int   game_icon_load(void);   // every wheel icon requested (kept in), once per run: 0 done   // getting in / out: the radio you get to plays st (veh: the vehicle's, else on foot)
 void  game_tune_diag(void);
-extern char g_skip[8];          // attach steps left out (radio.txt skip=): b l i m
+extern char g_skip[8];          // attach steps left out (radio.txt skip=): b l i m L h
 int   game_foot_radio(int on);       // the game's on-foot (headphones) radio on / off: 0 ok
 void  game_foot_mix(int on_foot, uint64_t speaker_station);   // skip the headphone mix for our on-foot playback
 void  game_foot_mix_restore(void);   // stock mix again (on stop)

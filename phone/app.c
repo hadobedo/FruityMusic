@@ -64,6 +64,7 @@ static void split(const char *s, char *artist, char *title, size_t n) {   // "Ar
 
 // the speaker settings (Settings page): the radio's "spk" reply "foot <0|1> out <tv|pad|both> padcar <0|1> vol <n> sync <ms> svc <0|1>"
 static int g_media = -1;   // the game's Media level (0..10: the Volume pill), -1 unknown (the on-foot volume then)
+static int g_bass = -1, g_hveh = -1;   // HD Haptics' strength (0 off) and its vehicle only (0 / 1); -1 unknown (an older radio)
 static int g_muffle, g_car = 1;   // g_car: Settings "In a vehicle" not Off   // the game's headphones muffle the world (Settings)
 static int g_split, g_mf = -1, g_mc = -1, g_veh;   // separate on-foot / vehicle levels (Settings): on, each
                                                                     // (0..10, -1 not yet); in a vehicle
@@ -72,9 +73,10 @@ static char g_status[160] = " ", g_station[64], g_footout[32] = " ";   // texts 
 static int g_idle;   // the radio holds our track (another station, radio off, the pause menu)
 static int g_page; static char g_out[8] = "tv";
 static void speaker_poll(void) {
+    g_bass = -1; g_hveh = -1;
     char r[256], out[8] = "", tx[96]; int foot, padcar, vol, sync, svc = 0, lead = 0, pocket = 0, mode = 0, radio = -1, veh = 0, media = -1, split = 0, mf = -1, mc = -1, overall = -1, padv = -1, psvc = 0, muffle = 0, car = 1;
-    if (radio_cmd("spk", r, sizeof r) || sscanf(r, "foot %d out %7s padcar %d vol %d sync %d svc %d carlead %d pocket %d mode %d radio %d veh %d media %d split %d mf %d mc %d overall %d pad %d psvc %d muffle %d car %d",
-                                                &foot, out, &padcar, &vol, &sync, &svc, &lead, &pocket, &mode, &radio, &veh, &media, &split, &mf, &mc, &overall, &padv, &psvc, &muffle, &car) < 5) {
+    if (radio_cmd("spk", r, sizeof r) || sscanf(r, "foot %d out %7s padcar %d vol %d sync %d svc %d carlead %d pocket %d mode %d radio %d veh %d media %d split %d mf %d mc %d overall %d pad %d psvc %d muffle %d car %d live %*d bass %d hveh %d",
+                                                &foot, out, &padcar, &vol, &sync, &svc, &lead, &pocket, &mode, &radio, &veh, &media, &split, &mf, &mc, &overall, &padv, &psvc, &muffle, &car, &g_bass, &g_hveh) < 5) {
         snprintf(g_footout, sizeof g_footout, "Radio not running"); snprintf(g_status, sizeof g_status, " "); return;
     }
     g_foot = foot; g_padcar = padcar; g_pocket = pocket; g_vol = vol; g_mode = mode; g_radio = radio; g_media = media; g_split = split; g_mf = mf; g_mc = mc; g_veh = veh; g_muffle = muffle; g_car = car;
@@ -136,6 +138,8 @@ static void page_texts(void) {   // the slots shared between pages (layout.py: w
     else if (g_page == P_ARTIST) phone_text(4, g_art_name);
     else if (ALBUMPAGE(g_page)) { phone_text(4, g_alb_name); phone_text(6, g_alb_name); phone_text(7, g_alb_by); }
     else if (g_page == P_SETTINGS) {
+        if (g_bass > 0) snprintf(v, sizeof v, "%d%%", g_bass);
+        phone_text(4, g_bass < 0 ? "—" : g_bass ? v : "Off");
         phone_text(5, g_footout); src_summary(v, sizeof v); phone_text(2, v); phone_text(7, "On a game station: a new one when each song ends"); }
 }
 static int g_tri = 1;   // Triangle opens us (the switch on page 0)
@@ -175,7 +179,7 @@ static void now_playing(double t) {
         snprintf(artist, sizeof artist, "Stopped");
         track_time(-1, -1, 0, t); g_playing = 0;
         phone_text(0, title); phone_text(1, artist);
-        phone_int(2, sh << 1 | bits()); phone_int(4, 1); phone_int(5, g_hop_on ? 2 + g_hop_active : 0); phone_int(6, g_hop_on | g_split << 1 | g_muffle << 2);
+        phone_int(2, sh << 1 | bits()); phone_int(4, 1); phone_int(5, g_hop_on ? 2 + g_hop_active : 0); phone_int(6, g_hop_on | g_split << 1 | g_muffle << 2 | (g_hveh > 0) << 3);
         g_gs_t = t; return;
     }
     if (kind == GS_ON) {   // (times below 0: between two songs or a station being switched to; the song may be blank then)
@@ -187,7 +191,7 @@ static void now_playing(double t) {
         track_time(-1, -1, 1, t);   // a game station: no bar or times (its length is rarely known)
         g_playing = 1;
         phone_text(0, title); phone_text(1, artist);
-        phone_int(2, 1 | sh << 1 | bits()); phone_int(4, 3); phone_int(5, g_hop_on ? 2 + g_hop_active : 0); phone_int(6, g_hop_on | g_split << 1 | g_muffle << 2);
+        phone_int(2, 1 | sh << 1 | bits()); phone_int(4, 3); phone_int(5, g_hop_on ? 2 + g_hop_active : 0); phone_int(6, g_hop_on | g_split << 1 | g_muffle << 2 | (g_hveh > 0) << 3);
         g_gs_t = t;
         // station shuffle follows the song only: a blank one (the station's name stands in) is not a song change
         if (strcmp(sn, g_hop_st)) { snprintf(g_hop_st, sizeof g_hop_st, "%s", sn); snprintf(g_hop_ti, sizeof g_hop_ti, "%s", song); }
@@ -205,7 +209,7 @@ static void now_playing(double t) {
     if (g_station[0] && t - g_gs_t < 4 && strcmp(state, "playing")) return;
     if (!nt) { snprintf(title, sizeof title, "No music yet"); snprintf(artist, sizeof artist, "Library \xe2\x80\xba Music sources"); }   // a fresh install / server not reached
     int playing = !strcmp(state, "playing");   // "idle": nobody hears it (another station, radio off, the pause menu): held
-    g_station[0] = 0; g_idle = !strcmp(state, "idle"); phone_int(5, 1); phone_int(6, g_hop_on | g_split << 1 | g_muffle << 2);
+    g_station[0] = 0; g_idle = !strcmp(state, "idle"); phone_int(5, 1); phone_int(6, g_hop_on | g_split << 1 | g_muffle << 2 | (g_hveh > 0) << 3);
     track_time(el, tot, playing, t);
     g_playing = playing;
     phone_text(0, title); phone_text(1, artist); phone_int(2, playing | sh << 1 | bits()); phone_int(4, playing ? 2 : 0);
@@ -450,6 +454,16 @@ void app_event(int ev) {
         g_widget = !g_widget; phone_card_show(g_widget); phone_log("home screen widget %s", g_widget ? "shown" : "hidden");
         if (g_widget) unlink(g_widget_off); else { FILE *f = fopen(g_widget_off, "w"); if (f) fclose(f); }
         break;
+    case EV_FF_BASS: {
+        if (g_bass < 0) break;
+        int next = left ? (g_bass ? (g_bass - 1) / 20 * 20 : 100) : (g_bass / 20 + 1) * 20;
+        if (next > 100 || !next) radio_cmd("haptics off", st, sizeof st);   // HD Haptics: Off, then 20 % .. 100 %
+        else { snprintf(c, sizeof c, "haptics %d", next); radio_cmd(c, st, sizeof st); }
+        speaker_poll(); page_texts(); break; }
+    case EV_FF_HAPVEH:      // Settings: HD Haptics only from vehicles' radios
+        if (g_hveh < 0) break;   // (an older radio would read "vehicle" as a strength)
+        g_hveh = !g_hveh; radio_cmd(g_hveh ? "haptics vehicle on" : "haptics vehicle off", st, sizeof st); phone_log("haptics vehicle only %s", g_hveh ? "on" : "off");
+        phone_int(6, g_hop_on | g_split << 1 | g_muffle << 2 | (g_hveh > 0) << 3); g_tnp = 0; break;
     case EV_FF_PADCAR: {            // in the car: Off, TV, TV + Controller, Controller (the TV silent); < > step, Cross = >
         static const char *const pc[3] = {"padcar off", "padcar on", "padcar only"};
         int k = !g_car ? 0 : 1 + g_padcar;
@@ -470,10 +484,10 @@ void app_event(int ev) {
         g_tnp = 0; break;
     case EV_FF_SPLITVOL:    // Settings: separate on-foot and vehicle volume
         g_split = !g_split; radio_cmd(g_split ? "split on" : "split off", NULL, 0); phone_log("separate volumes %s", g_split ? "on" : "off");
-        g_mf = g_mc = g_split ? g_media : -1; phone_int(6, g_hop_on | g_split << 1 | g_muffle << 2); g_tnp = 0; break;
+        g_mf = g_mc = g_split ? g_media : -1; phone_int(6, g_hop_on | g_split << 1 | g_muffle << 2 | (g_hveh > 0) << 3); g_tnp = 0; break;
     case EV_FF_MUFFLE:      // Settings: the game's headphones muffle the world (off: they don't)
         g_muffle = !g_muffle; radio_cmd(g_muffle ? "muffle on" : "muffle off", NULL, 0); phone_log("headphones muffle %s", g_muffle ? "on" : "off");
-        phone_int(6, g_hop_on | g_split << 1 | g_muffle << 2); g_tnp = 0; break;
+        phone_int(6, g_hop_on | g_split << 1 | g_muffle << 2 | (g_hveh > 0) << 3); g_tnp = 0; break;
     case EV_FF_HOPBTN:   // Now Playing on a game station: station shuffle paused / resumed
         g_hop_active = !g_hop_active; phone_log("station shuffle %s", g_hop_active ? "resumed" : "paused"); g_tnp = 0; break;
     case EV_FF_STATION:             // Station row: Left = the previous station on the wheel, Right / Cross = the next

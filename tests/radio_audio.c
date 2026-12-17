@@ -3,42 +3,19 @@
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include "../src/radio/pcm_history.h"
 #include "../src/spk/copy_clock.h"
 
-static void check_clock(int ppm) {
-    struct copy_clock c;
-    copy_clock_reset(&c);
-    double buffered = COPY_PRIME, pending = 0, min = buffered, max = buffered;
-    for (int tick = 0; tick < 8 * 3600 * 200; tick++) {
-        buffered -= 240;
-        assert(buffered >= 0);
-        if (buffered < min) min = buffered;
-        pending += 240 * (1 + ppm / 1e6);
-        // The game releases the accumulated audio after a 60 ms delay in the poll loop.
-        if (tick % (180 * 200) >= 12) {
-            buffered += pending / c.step;
-            pending = 0;
-        }
-        if (buffered > max) max = buffered;
-        if (tick % 20 == 0) copy_clock_level(&c, (unsigned)buffered);
-        if (tick % (60 * 200) == 60 * 200 - 1) {
-            assert(fabs(buffered - COPY_PRIME) < 5 * 48);
-            assert((c.step - 1) * ppm > 0);
-        }
-    }
-    assert(max < 105 * 48);
-    printf("8 hours at %+d ppm: %.1f..%.1f ms buffered, no underruns\n", ppm, min / 48, max / 48);
-}
-
+// (the car copy against the TV, 8 hours included: tests/copy_sync.c)
 static void check_packets(double step) {
     static int16_t in[3000 * 2], a[3100 * 2], b[3100 * 2];
     for (int i = 0; i < 3000; i++) { in[2 * i] = (int16_t)(i - 1500); in[2 * i + 1] = (int16_t)(1500 - i); }
     struct copy_clock c;
-    copy_clock_reset(&c); c.step = step;
+    copy_clock_init(&c); c.step = step;
     long na = 0, nb = 0;
     for (int i = 0; i < 3000; i += COPY_IN) na += copy_clock_pcm(&c, in + 2 * i, COPY_IN, a + 2 * na);
-    copy_clock_reset(&c); c.step = step;
+    copy_clock_init(&c); c.step = step;
     for (int i = 0; i < 3000;) {
         int n = i % 411 + 1;
         if (n > 3000 - i) n = 3000 - i;
@@ -91,9 +68,24 @@ static void check_mute(uint32_t size, unsigned frame) {
     printf("8 hours of %s ring wraps and stream reuse passed\n", frame == 2 ? "mono" : "stereo");
 }
 
+// a stream filled again from its play position (handover.h): what played before it stays for the controller copy
+static void check_patch(void) {
+    static struct pcm_history h; static uint8_t a[4000], b[1000], o[4000];
+    h.first = h.end = 0;
+    memset(a, 1, sizeof a); pcm_remember(&h, 100, a, sizeof a);        // 100..4100
+    memset(b, 2, sizeof b); pcm_patch(&h, 3000, b, sizeof b);          // 3000..4000 again
+    assert(h.first == 100 && h.end == 4100);
+    assert(pcm_recall(&h, 100, o, 4000) == 4000);
+    for (int i = 0; i < 4000; i++) assert(o[i] == (i >= 2900 && i < 3900 ? 2 : 1));
+    pcm_patch(&h, 4000, b, sizeof b);                                   // past the end: joined
+    assert(h.first == 100 && h.end == 5000);
+    pcm_patch(&h, 9000, b, sizeof b);                                   // a gap: starts over, as pcm_remember
+    assert(h.first == 9000 && h.end == 10000);
+    printf("history patch passed\n");
+}
+
 int main(void) {
-    check_clock(750);
-    check_clock(-750);
+    check_patch();
     check_packets(0.99);
     check_packets(1.01);
     check_mute(RING, 4);

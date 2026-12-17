@@ -210,7 +210,9 @@ int cover_take(unsigned char *bc7) {
     return r;
 }
 const unsigned char *cover_plain(void) { return g_plain; }
+void kwrap_name(const char *name) __attribute__((weak));   // (kwrap.c: the console build only)
 static void *thread(void *arg) {
+    if (kwrap_name) kwrap_name("cover");
     static uint8_t rgba[N * N * 4], bc7[N * N];
     while (!atomic_load(&g_quit)) {
         static char id[KEYN], album[KEYN]; const source *src; int seq;

@@ -31,7 +31,8 @@ compatible with the GTA6-FM-jellyfin radio it replaces.
 | `artists <off> <n>` | `<total>`, then `r<artist>\t<name>\t<n albums · n tracks>` lines |
 | `album <album> <off> <n>` | `<total>`, then `t<k> <track> <secs>\t<title>\t<no · artist>` lines (k: its place in the album) |
 | `srcctl plex forget` | `ok`: drops the Plex server and token (the library reloads) |
-| `spk` | `foot <0\|1> out <tv\|pad\|both> padcar <0\|1\|2> vol <0..100> sync <ms> svc <0\|1> carlead <ms> pocket <0\|1> mode <0\|1\|2> radio <-1\|0\|1> veh <0\|1> media <-1..10> split <0\|1> mf <n> mc <n> overall <-1..10> pad <0..10> psvc <0\|1> muffle <0\|1> car <0\|1> live <0\|1>`: speaker settings; mode 0 game radio only, 1 on foot, 2 the car's copy to the controller. `media` / `overall`: the game's levels (-1 unknown); `mf` / `mc`: the on-foot / vehicle levels; `pad`: the controller level; `psvc` 1: the service can set it (v7) |
+| `haptics`, `haptics on`, `haptics off`, `haptics <1..100>` | HD Haptics (the controller's haptics follow the music, for both library and game radio): show stats, enable, disable or set the strength. A strength enables it. `haptics lead <car ms> <foot ms>`, `haptics sync <ms>` (> 0: the controller later), `haptics port` (the game's haptics port now), `haptics vehicle on\|off` (vehicle only: the haptics come only from vehicles' radios, full in your vehicle with its radio on, fading with distance on foot near one, off otherwise; off by default). `rumble ...` is the same command (the old name) |
+| `spk` | `foot <0\|1> out <tv\|pad\|both> padcar <0\|1\|2> vol <0..100> sync <ms> svc <0\|1> carlead <ms> pocket <0\|1> mode <0\|1\|2> radio <-1\|0\|1> veh <0\|1> media <-1..10> split <0\|1> mf <n> mc <n> overall <-1..10> pad <0..10> psvc <0\|1> muffle <0\|1> car <0\|1> live <0\|1> bass <0..100> hveh <0\|1>`: speaker settings; mode 0 game radio only, 1 on foot, 2 the car's copy to the controller. `media` / `overall`: the game's levels (-1 unknown); `mf` / `mc`: the on-foot / vehicle levels; `pad`: the controller level; `psvc` 1: the service can set it (v7); `bass`: HD Haptics' strength (0 off), `hveh`: its vehicle only |
 | `gs` | the game station playing: `<elapsed ms> <length ms> <station>\t<title>\t<artist>`, `S <station>` (stopped with `radiostop`), or `-` |
 | `diag` | free-form multi-line text for people (not parsed by the phone app) |
 
@@ -64,7 +65,7 @@ compatible with the GTA6-FM-jellyfin radio it replaces.
 | `autolevel on\|off` / `ourgain <dB>` | level our music to the game stations' loudness (default on) / a fixed trim |
 | `vol<N>` / `vol <N>` | stores N (the phone app sends 0..200 in steps of 10). Reported in `np` / `status`; **no audible effect**: the game's radio volume applies (same as the old radio in radio-output mode) |
 | `mode car\|always` | stored and reported; no effect |
-| `reload` | fetch the library again; the playing track and the queue are kept (matched by item id) |
+| `reload` | fetch the library again; the playing track and the queue are kept (matched by item id, else by source, title, artist, album and length: a file added to the server again gets a new id) |
 | `login <url>\t<username>\t<password>` | sign in, save the token, and replace the library and queue on success |
 | `playalbum <album> <k>` | play the album's track k; the rest of the album replaces the queue |
 | `enqueuealbum <album>` | add the whole album to the queue |
@@ -82,6 +83,15 @@ Diagnostics (no reply, results in `radio.log` or files): `voices <s>` every stre
 
 Unknown commands are ignored.
 
+**Picked tracks** (`play`, `playq`, `playalbum`, and the queue's next on `next` or when a song ends) are opened before
+the song playing stops. One that won't open never turns into another song without a word: a notification says
+`Couldn't play <title>` (`Couldn't play <title> or the next <n> songs` for a run), then the album's / queue's next
+plays (at most 5 tried in a row), else the song playing goes on (nothing playing: the live radio or the play order).
+On an HTTP 404 (Jellyfin or Plex: the id is gone, usually because the file was added again) the library is loaded
+again in the background first, at most once a minute, and the same song is looked for by title, artist, album and
+length and tried once more. Track, album and artist numbers the phone got before a reload still mean the same song /
+album / artist until it lists that kind again (`lib` / `upnext`, `albums`, `artists`).
+
 Send `login` from `127.0.0.1` with literal tabs between fields. URL, username and password may be up to 255, 127
 and 511 UTF-8 bytes respectively. Use `jf` to check the result after the server and library have responded. The
 command is accepted over UDP only.
@@ -93,7 +103,7 @@ command is accepted over UDP only.
 | `jellyfin.txt` | `url=`, `username=` and `password=` for initial sign-in. FruityMusic saves `token=` and removes `password=` after authentication. API key setup still uses `api_key=` and optional `user=`. Library filters are `playlist=`, `parent_id=`, `genre=` and `limit=`. |
 | `plex.txt` | `url=`, `token=`, `client=` (this console's Plex client id), `server=`, `section=` (one library by name or key), `limit=` |
 | `music/` | local files (MP3, FLAC, WAV, Ogg), any depth. Also read: `/mnt/usb0..7/music/`, `/mnt/usb0..7/radio/`, `/data/gta6-fm/` (top folder only) |
-| `radio.txt` | `sources=` (enabled sources in library order, default `jellyfin,plex,local`), `shuffle=`, `track_notify=`, `station=vault\|tuned`, `split_volume=`, `media_foot=`, `media_car=`, `pad_volume=`, `auto_level=`, `our_gain_db=` (template written if missing; old keys tolerated) |
+| `radio.txt` | `sources=` (enabled sources in library order, default `jellyfin,plex,local`), `shuffle=`, `track_notify=`, `station=vault\|tuned`, `split_volume=`, `media_foot=`, `media_car=`, `pad_volume=`, `haptics=` (off by default), `haptics_strength=`, `haptics_lead_ms=`, `haptics_sync_ms=`, `haptics_vehicle=` (0 by default), `auto_level=`, `our_gain_db=` (template written if missing; old keys tolerated) |
 | `resume.txt` | `<pid> <time> <playing 0\|1> <seconds>` then the track's key: where the song was, written every 5 s while it changes and at stop. The next start goes on from there (any game); it also plays at once if it was playing in the same game less than 2 minutes ago (an update). Not used with live radio |
 | `live.txt` | live radio: the clock shift (ms), then the song it last started: when its slot began (ms since 2026-01-01 UTC, not shifted) and its key. At start and when the library or shuffle changes, the clock is moved so that song keeps its slot |
 | `radio.log` | log, truncated at start. Jellyfin credentials are omitted |

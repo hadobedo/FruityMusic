@@ -1,9 +1,9 @@
 {
   "slug": "fruityfish_radio",
   "name": "FruityMusic radio",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "description": "Radio on foot and on the DualSense, plus Jellyfin, Plex and local music",
-  "changes": "Open the in-game phone once after starting GTA VI to add FruityMusic to the radio wheel",
+  "changes": "HD Haptics for your music and game stations, everywhere or only from vehicles. Turn it on in FruityMusic Settings",
   "kind": "payload",
   "start": "game",
   "stop": "clean",

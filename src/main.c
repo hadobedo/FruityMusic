@@ -19,6 +19,8 @@
 #include <sys/stat.h>
 #include <sys/time.h>
 #include <fcntl.h>
+#include <pthread.h>
+#include <stdatomic.h>
 
 #include "config.h"
 #include "jellyfin/jf.h"
@@ -26,9 +28,13 @@
 #include "radio/cover.h"
 #include "radio/game.h"
 #include "radio/passthru.h"
-#include "radio/rumble.h"
+#include "radio/haptics.h"
+#include "parked.h"
 
-static int g_rumble = 1, g_rumble_str = 60, g_rumble_lead[2] = { 150, 250 };   // bass rumble (radio.txt rumble=, rumble_strength=)
+// HD Haptics (radio.txt haptics=, haptics_strength=): off (the default) or on with a strength. No rumble fallback: the
+// old SET_CONTROL_SHAKE path (rumble.c) is never started; only its detector runs, inside the waveform (hwave.c)
+static int g_haptics = 0, g_hap_str = 60, g_hap_lead[2] = { 150, 250 }, g_hap_sync = 0;
+static int g_hap_veh = 0;   // haptics_vehicle=1: only from vehicles' radios, fading with distance (haptics.h)
 #include "fbstation.h"
 #include "spk/proto.h"
 #include "spk/spk.h"
@@ -38,7 +44,8 @@ static int g_rumble = 1, g_rumble_str = 60, g_rumble_lead[2] = { 150, 250 };   /
 #define PKT   512                   // frames per push
 #define HIGH  (RATE * 8 / 10)       // keep ~0.8 s queued for the radio
 
-enum { C_NONE, C_NEXT, C_PREV, C_STOP, C_JUMP, C_GONE };   // C_JUMP: play g_override next; C_GONE: the game exited
+enum { C_NONE, C_NEXT, C_PREV, C_STOP, C_JUMP, C_GONE, C_WAIT };   // C_JUMP: play g_override next; C_GONE: the game exited;
+                                                                  // C_WAIT: a picked track is looked for again (pick_open)
 
 // ---------------- log, notifications ----------------
 static FILE *g_logf;
@@ -142,9 +149,11 @@ static void load_settings(void) {
                   "# speaker) or both. pad_car=1: the controller speaker also plays in the car, 2: only it (the TV silent). foot_volume: 0..100\n"
                   "# headphone_muffle=1: keep the game's muffling of the world while the radio plays on in-game headphones\n"
                   "headphone_muffle=0\n"
-                  "# the TV and controller volume and the controller delay: FruitBasket > Credits & Settings > App audio\n"
+                  "# the TV and controller volume and the controller delay: FruitBasket > Settings\n"
                   "# car=0: in a vehicle the music pauses and the vehicle's radio goes off (foot=0: the same on foot)\n"
                   "foot=1\ncar=1\nfoot_out=tv\npad_car=0\nfoot_volume=60\npocket=1\n"
+                  "# HD Haptics: the controller's haptics follow your music and game stations (0 off, 1 on; strength 1..100)\n"
+                  "# haptics_vehicle=1: only from vehicles' radios, like the car's speakers (fades as you walk away)\nhaptics=0\nhaptics_strength=60\nhaptics_vehicle=0\n"
                   "# live=1: live radio: the station is always on air, tuning in joins the song that's on now part-way through\n"
                   "live=0\n", f);
             fclose(f);
@@ -170,9 +179,11 @@ static void load_settings(void) {
         else if (!strncmp(l, "pocket=", 7)) { g_pocket = atoi(l + 7) != 0; has_pocket = 1; }
         else if (!strncmp(l, "car_lead_ms=", 12)) g_car_lead = atoi(l + 12);
         else if (!strncmp(l, "our_lead_ms=", 12)) g_our_lead = atoi(l + 12);
-        else if (!strncmp(l, "rumble=", 7)) g_rumble = atoi(l + 7) != 0;
-        else if (!strncmp(l, "rumble_strength=", 16)) g_rumble_str = atoi(l + 16);
-        else if (!strncmp(l, "rumble_lead_ms=", 15)) sscanf(l + 15, "%d,%d", &g_rumble_lead[0], &g_rumble_lead[1]);
+        else if (!strncmp(l, "haptics=", 8)) g_haptics = atoi(l + 8) != 0;   // (the old rumble= keys: ignored)
+        else if (!strncmp(l, "haptics_strength=", 17)) { g_hap_str = atoi(l + 17); g_hap_str = g_hap_str < 1 ? 1 : g_hap_str > 100 ? 100 : g_hap_str; }
+        else if (!strncmp(l, "haptics_lead_ms=", 16)) sscanf(l + 16, "%d,%d", &g_hap_lead[0], &g_hap_lead[1]);
+        else if (!strncmp(l, "haptics_sync_ms=", 16)) g_hap_sync = atoi(l + 16);
+        else if (!strncmp(l, "haptics_vehicle=", 16)) g_hap_veh = atoi(l + 16) != 0;
         else if (!strncmp(l, "auto_level=", 11)) pt_autolevel(atoi(l + 11) != 0);
         else if (!strncmp(l, "our_gain_db=", 12)) { g_our_gain_db = atof(l + 12); if (g_our_gain_db > 0) g_our_gain_db = 0; if (g_our_gain_db < -30) g_our_gain_db = -30; }
         else if (!strncmp(l, "split_volume=", 13)) g_split = atoi(l + 13) != 0;
@@ -218,7 +229,7 @@ static void split_tick(int v) {   // every 50 ms (v: in a vehicle): the level of
     }
     if (g_media != *cur) { *cur = g_media; save_level(v); L("volume: the %s level is now %d (Media changed in the game)", v ? "vehicle" : "on-foot", g_media); }
 }
-static void apply_spk(void) { spk_padvol(pad_volume()); spk_set(g_foot, g_foot_out, g_pad_car, spk_volume(), g_sync_ms); spk_carlead(g_car_lead); spk_ourlead(g_our_lead); }
+static void apply_spk(void) { haptics_tv_delay(-g_sync_ms); spk_padvol(pad_volume()); spk_set(g_foot, g_foot_out, g_pad_car, spk_volume(), g_sync_ms); spk_carlead(g_car_lead); spk_ourlead(g_our_lead); }
 
 // ---------------- the library ----------------
 // A track: its source and the source's key, plus what the lists and the wheel show. One allocation per track (strs).
@@ -267,13 +278,14 @@ static int add_cb(const src_item *it, void *ud) {
     return 0;
 }
 // The tracks of every enabled source into out; returns the count, or -1 when none answered. login goes to login_src
-// (its sign-in fields), the others load with their saved settings.
-static int load_library(struct track *out, const source *login_src, const char *login) {
+// (its sign-in fields), the others load with their saved settings. src_n: the count per source (g_src_n's layout).
+// Also runs on its own thread (bg_load), so it touches no player state.
+static int load_library(struct track *out, const source *login_src, const char *login, int *src_n) {
     struct load_ctx c = { out, 0, MAXT, NULL };
     int any = 0;
     for (int i = 0; g_sources[i]; i++) {
         const source *s = g_sources[i];
-        g_src_n[i] = -1;
+        src_n[i] = -1;
         if (!src_enabled(s) && s != login_src) continue;
         int before = c.n;
         c.src = s;
@@ -284,7 +296,7 @@ static int load_library(struct track *out, const source *login_src, const char *
             L("%s: not loaded (%s)", s->id, s->status());
             continue;
         }
-        g_src_n[i] = c.n - before;
+        src_n[i] = c.n - before;
         any = 1;
     }
     if (!any) return -1;
@@ -478,38 +490,136 @@ static void toggle_shuffle(void) {
     L("shuffle %s", g_shuffle ? "on (reshuffled)" : "off (library order)");
     if (g_track_notify) notify(g_shuffle ? "Shuffle on" : "Shuffle off");
 }
-// "reload": the library again; the playing track and the queue are kept (matched by item id). Old labels are
-// leaked on purpose: a reply may be using one. Returns 0 ok.
-static int reload_library(const source *login_src, const char *login) {
-    struct track *nt = calloc(MAXT, sizeof *nt);
-    if (!nt) { L("reload: out of memory"); return -1; }
-    int n = load_library(nt, login_src, login);
-    if (n < 0) { free(nt); if (!login) notify("%s: refresh failed (see radio.log)", APP_NAME); return -1; }
-    int map_cur = -1;
-    if (login || !n) {
-        g_cur = g_pos = g_nq = 0;
-        g_override = -1;
-    } else {
-        #define REMAP(i) do { int o_ = (i), r_ = -1; if (o_ >= 0 && o_ < g_nt) for (int k_ = 0; k_ < n; k_++) \
-            if (nt[k_].src == g_t[o_].src && !strcmp(nt[k_].key, g_t[o_].key)) { r_ = k_; break; } (i) = r_; } while (0)
-        map_cur = g_cur; REMAP(map_cur);
-        int q = 0;
-        for (int k = 0; k < g_nq; k++) { int i = g_q[k]; REMAP(i); if (i >= 0) g_q[q++] = i; }
-        g_nq = q;
-        if (g_override >= 0) REMAP(g_override);
-        #undef REMAP
+// ---- after a reload: the same song in the new library. Its key, else (the server gave it a new id: the file was added
+// again) the same source, title, artist and album, the length within 2 s, the same track number first. hint: the
+// index to try first (the lists mostly keep their order)
+static int same_song(const struct track *a, const struct track *b) {
+    if (a->src != b->src || strcmp(a->title, b->title) || strcmp(a->artist, b->artist) || strcmp(a->album, b->album)) return 0;
+    return a->secs <= 0 || b->secs <= 0 || abs(a->secs - b->secs) <= 2;
+}
+static int find_song(const struct track *t, const struct track *in, int n, int hint) {
+    if (hint >= 0 && hint < n && in[hint].src == t->src && !strcmp(in[hint].key, t->key)) return hint;
+    for (int k = 0; k < n; k++) if (in[k].src == t->src && !strcmp(in[k].key, t->key)) return k;
+    int f = -1;
+    for (int k = 0; k < n; k++) if (same_song(&in[k], t)) { if (in[k].no == t->no) return k; if (f < 0) f = k; }
+    return f;
+}
+// The phone's indices from before a reload (it lists albums / artists / tracks, then sends an index): old -> new
+// (-1: gone), until it lists that kind again. NULL: nothing moved.
+static int *g_xt, g_xt_n, *g_xa, g_xa_n, *g_xr, g_xr_n;
+static int xl(const int *m, int n, int i) { return m && i >= 0 && i < n ? m[i] : i; }
+static void xl_drop(int **m) { free(*m); *m = NULL; }
+static void xl_set(int **x, int *xn, int *map, int n, int newn) {   // takes map (n old entries)
+    if (*x) {   // a second reload before the phone listed again: old -> newer
+        for (int i = 0; i < *xn; i++) (*x)[i] = (*x)[i] >= 0 && (*x)[i] < n ? map[(*x)[i]] : -1;
+        free(map); return;
     }
+    int same = n == newn;
+    for (int i = 0; same && i < n; i++) same = map[i] == i;
+    if (same) { free(map); return; }
+    *x = map; *xn = n;
+}
+// a pick being opened (pick_open, below): the queue it goes back to; kept in step here
+static struct { int tries, reloaded, pos, nq, q[MAXQ]; char first[200]; } g_pk = { .pos = -1, .nq = -1 };
+static int g_ov_pick;                       // g_override is a track you picked
+static int g_pre_t = -1;                    // the pick, already open (play() takes it)
+// The new library in: the playing track, the queue and the phone's indices follow (by key, else the same song). fresh:
+// a sign-in, nothing carried over. Old labels are leaked on purpose: a reply may be using one.
+static int lib_swap(struct track *nt, int n, const int *src_n, int fresh, const char *why) {
+    int was = g_nt, *map = malloc(((size_t)was + 1) * sizeof *map);
+    if (!map) { L("%s: out of memory", why); for (int k = 0; k < n; k++) free(nt[k].key); free(nt); return -1; }
+    for (int o = 0, d = 0; o < was; o++) { int k = fresh ? -1 : find_song(&g_t[o], nt, n, o + d); map[o] = k; if (k >= 0) d = k - o; }
+    #define RE(i) ((i) >= 0 && (i) < was ? map[i] : -1)
+    int map_cur = RE(g_cur), q = 0;
+    for (int k = 0; k < g_nq; k++) if (RE(g_q[k]) >= 0) g_q[q++] = RE(g_q[k]);
+    g_nq = q;
+    if (g_pk.nq > 0) { q = 0; for (int k = 0; k < g_pk.nq; k++) if (RE(g_pk.q[k]) >= 0) g_pk.q[q++] = RE(g_pk.q[k]); g_pk.nq = q; }
+    g_pk.pos = -1;   // (a new order)
+    if (g_override >= 0) g_override = RE(g_override);
+    if (g_override < 0) g_ov_pick = 0;
+    g_pre_t = RE(g_pre_t);
+    #undef RE
+    // the old albums and artists, by name, for the phone's indices
+    int *oat = g_at, *oar = g_ar, ona = g_na, onr = g_nr; struct album *oalb = g_alb; struct artist *oart = g_art;
     struct track *old = g_t;
-    int was = g_nt;
+    g_at = g_ar = NULL; g_alb = NULL; g_art = NULL;
     g_t = nt; g_nt = n; g_lib_ok = 1;
+    memcpy(g_src_n, src_n, sizeof g_src_n);
     build_index();
+    if (fresh) { xl_drop(&g_xt); xl_drop(&g_xa); xl_drop(&g_xr); free(map); }
+    else {
+        int *ma = malloc(((size_t)ona + 1) * sizeof *ma), *mr = malloc(((size_t)onr + 1) * sizeof *mr);
+        for (int a = 0; ma && a < ona; a++) {   // the same album: its id, else its name and artist
+            const struct track *f = &old[oat[oalb[a].start]];
+            ma[a] = -1;
+            for (int pass = 0; pass < 2 && ma[a] < 0; pass++)
+                for (int b = 0; b < g_na; b++) {
+                    const struct track *g = &g_t[g_at[g_alb[b].start]];
+                    if (g->src != f->src) continue;
+                    if (pass ? !strcasecmp(t_album(g), t_album(f)) && !strcasecmp(t_artist(g), t_artist(f)) : f->album_key[0] && !strcmp(g->album_key, f->album_key)) { ma[a] = b; break; }
+                }
+        }
+        for (int r = 0; mr && r < onr; r++) {
+            const char *name = t_artist(&old[oat[oalb[oar[oart[r].start]].start]]);
+            mr[r] = -1;
+            for (int b = 0; b < g_nr; b++) if (!strcasecmp(name, t_artist(&g_t[g_at[g_alb[g_ar[g_art[b].start]].start]]))) { mr[r] = b; break; }
+        }
+        xl_set(&g_xt, &g_xt_n, map, was, n);
+        if (ma) xl_set(&g_xa, &g_xa_n, ma, ona, g_na); else xl_drop(&g_xa);
+        if (mr) xl_set(&g_xr, &g_xr_n, mr, onr, g_nr); else xl_drop(&g_xr);
+        if (g_xt || g_xa || g_xr) L("%s: the phone's lists moved (tracks %s, albums %s, artists %s): its next picks are matched to the new library",
+                                    why, g_xt ? "moved" : "same", g_xa ? "moved" : "same", g_xr ? "moved" : "same");
+    }
+    free(oat); free(oar); free(oalb); free(oart);
     for (int k = 0; k < was; k++) free(old[k].key);   // (play() keeps its own copies of what it uses)
     free(old);
     if (map_cur >= 0) g_cur = map_cur; else if (g_cur >= g_nt) g_cur = 0;
     if (g_pos >= g_nt) g_pos = 0;
     set_order(g_shuffle, map_cur);
     live_fill("library changed");
-    L("reload: %d -> %d tracks, playing track %d", was, n, map_cur);
+    L("%s: %d -> %d tracks, playing track %d", why, was, n, map_cur);
+    return 0;
+}
+
+// The library loaded again by itself, on its own thread (bg_load) so the music plays on: when a track is not on the
+// server under its id (HTTP 404). At most once a minute (g_reload_gap); lib_swap runs on the player's thread (bg_poll).
+static pthread_mutex_t g_load_mx = PTHREAD_MUTEX_INITIALIZER;   // one load at a time (the sources keep state while listing)
+static int g_reload_gap = 60, g_bg, g_bg_stale, g_bg_n, g_bg_srcn[8];   // g_bg: 0 none, 1 loading, 2 loaded
+static struct track *g_bg_t;
+static pthread_t g_bg_th;
+static double g_bg_at = -1e9;
+static void *bg_load(void *u) {
+    pthread_mutex_lock(&g_load_mx);
+    g_bg_n = load_library(g_bg_t, NULL, NULL, g_bg_srcn);
+    pthread_mutex_unlock(&g_load_mx);
+    __atomic_store_n(&g_bg, 2, __ATOMIC_RELEASE);
+    return u;
+}
+static int bg_reload(void) {   // 0: a reload is running (started now or before); -1: not now (one less than a minute ago)
+    if (__atomic_load_n(&g_bg, __ATOMIC_ACQUIRE)) return 0;
+    double t = now_s();
+    if (t - g_bg_at < g_reload_gap) { L("reload: the last one by itself was %.0f s ago, not again yet", t - g_bg_at); return -1; }
+    if (!(g_bg_t = calloc(MAXT, sizeof *g_bg_t))) return -1;
+    g_bg_at = t; g_bg_stale = 0; g_bg = 1;
+    if (pthread_create(&g_bg_th, NULL, bg_load, NULL)) { g_bg = 0; free(g_bg_t); g_bg_t = NULL; L("reload: thread could not start"); return -1; }
+    L("reload: a track isn't on the server under its id: loading the library again (the music plays on)");
+    return 0;
+}
+
+// "reload" / "login": the library again, here and now. login: the queue and the playing track start over. Returns 0 ok.
+static void want_drop(void);
+static int reload_library(const source *login_src, const char *login) {
+    struct track *nt = calloc(MAXT, sizeof *nt);
+    if (!nt) { L("reload: out of memory"); return -1; }
+    int src_n[8];
+    pthread_mutex_lock(&g_load_mx);
+    int n = load_library(nt, login_src, login, src_n);
+    pthread_mutex_unlock(&g_load_mx);
+    if (n < 0) { free(nt); if (!login) notify("%s: refresh failed (see radio.log)", APP_NAME); return -1; }
+    if (g_bg == 1) g_bg_stale = 1;   // (one of its own still loading: this one is newer)
+    int fresh = login || !n;
+    if (fresh) { g_cur = g_pos = g_nq = 0; g_override = -1; g_ov_pick = 0; g_pk.nq = -1; want_drop(); }
+    if (lib_swap(nt, n, src_n, fresh, "reload")) return -1;
     notify("%s: %d tracks", APP_NAME, n);
     return 0;
 }
@@ -558,6 +668,7 @@ static void pause_foot(int pause) {
 static int g_place_off, g_place_resume;   // where you are is set to Off (Settings); it paused the music (play again elsewhere)
 static double g_place_t;
 static int g_live_sync;   // live radio: played again / tuned in / heard again: join the song on now (wait_room)
+static int g_cur_pick;    // the song playing is one you picked (play, an album, the queue): live radio leaves it alone
 
 // Where in which song: resume.txt, written every few seconds while it changes and at stop, read at the next start
 // (a stop and start, an update, the next game): the song goes on from there. "<pid> <time> <playing> <s>\n<key>\n"
@@ -591,12 +702,12 @@ static void apply_pause(void) {
 static int g_start_at;   // the next track opens here (s): a resume, live radio
 static int live_join(void) {
     g_live_sync = 0;
-    if (!g_live || !g_nt) return C_NONE;
+    if (!g_live || !g_nt || g_cur_pick) return C_NONE;   // (your pick plays on; the live radio after your picks end)
     long long x = l_clock(); struct lpos p; l_at(x, &p);
     int at = (int)((x - p.start) / 1000);
     long long here = (g_outf - pt_buffered()) / RATE;
     if (g_cur_open && p.t == g_cur && here >= at - 3 && here <= at + 3) return C_NONE;
-    g_override = p.t; g_start_at = at;
+    g_override = p.t; g_start_at = at; g_ov_pick = 0;
     live_anchor(&p);
     L("live: on now: track %d at %d s", p.t, at);
     return C_JUMP;
@@ -609,8 +720,102 @@ static void live_next(int cur, int d, int keep) {
     long long dms = keep ? 0 : p.start - x;
     g_live_ms += dms;
     live_anchor(&p);
-    g_override = p.t; g_start_at = 0;
+    g_override = p.t; g_start_at = 0; g_ov_pick = 0;
     L("live: %s track %d from the top (clock %+.1f s, now %+lld s)", d > 0 ? "next" : "previous", p.t, dms / 1000.0, g_live_ms / 1000);
+}
+
+// ---------------- a track you picked ----------------
+// play, playalbum, playq and the queue's next are opened before anything else stops, so a song that won't open never
+// quietly turns into another one. A note says which one it couldn't play; then the next of the album / queue plays (at
+// most PICK_TRIES songs in a row), else the song playing goes on (nothing playing: the live radio / the order). On an
+// HTTP 404 (the server gave the song a new id: the file was added again) the library loads again first (bg_reload) and
+// the same song is tried once more, found by its title, artist, album and length (g_want).
+#define PICK_TRIES 5
+static void *g_pre; static const source *g_pre_src;   // the pick, open (g_pre_t)
+static struct { int on; struct track t; double at; } g_want;   // the pick looked for once the reload is in (its own copy)
+static void want_drop(void) { if (g_want.on) track_free(&g_want.t); g_want.on = 0; }
+static void want_set(int t) {
+    want_drop();
+    struct load_ctx c = { &g_want.t, 0, 1, g_t[t].src };
+    const struct track *x = &g_t[t];
+    src_item it = { x->key, x->album_key, x->title, x->artist, x->album, x->no, x->secs };
+    if (!add_cb(&it, &c)) { g_want.on = 1; g_want.at = now_s(); }
+}
+static void pre_close(void) { if (g_pre) g_pre_src->close(g_pre); g_pre = NULL; g_pre_t = -1; }
+// A new pick (a command, the queue's next). pos / save_q: the order's place and the queue to go back to if nothing
+// opens (playalbum and playq replace the queue; drop: the entry picked, not put back)
+static void pick_begin(int save_q, int drop) {
+    pre_close();
+    if (g_want.on) { L("pick: no longer looking for %s", g_want.t.label); want_drop(); }
+    g_pk.tries = g_pk.reloaded = 0; g_pk.first[0] = 0; g_pk.pos = g_pos; g_pk.nq = -1;
+    if (save_q) { g_pk.nq = 0; for (int k = 0; k < g_nq; k++) if (k != drop) g_pk.q[g_pk.nq++] = g_q[k]; }
+}
+static void pick_failed(const char *title) { if (!g_pk.tries++) snprintf(g_pk.first, sizeof g_pk.first, "%s", title); }
+static void pick_note(void) {
+    if (g_pk.tries == 1) notify("Couldn't play %.80s", g_pk.first);
+    else if (g_pk.tries > 1) notify("Couldn't play %.80s or the next %d song%s", g_pk.first, g_pk.tries - 1, g_pk.tries > 2 ? "s" : "");
+    g_pk.tries = 0;
+}
+static int pick_end(int have) {   // nothing opened: back to what was (the order's place, the queue before)
+    pick_note();
+    if (g_pk.pos >= 0 && g_pk.pos < g_nt) g_pos = g_pk.pos;
+    if (g_pk.nq >= 0) { memcpy(g_q, g_pk.q, (size_t)g_pk.nq * sizeof g_q[0]); g_nq = g_pk.nq; }
+    g_pk.nq = -1; g_override = -1; g_ov_pick = 0;
+    L("pick: nothing opened: %s goes on", have ? "the song playing" : g_live ? "the live radio" : "the play order");
+    return C_NONE;
+}
+static int pick_more(int have) {   // after one that won't open: the queue's next, else the end
+    if (g_pk.tries >= PICK_TRIES) { L("pick: %d songs in a row won't open, stopped trying", g_pk.tries); return pick_end(have); }
+    if (!g_nq) return pick_end(have);
+    g_override = g_q[0]; g_ov_pick = 1;
+    memmove(g_q, g_q + 1, (size_t)(g_nq - 1) * sizeof g_q[0]); g_nq--;
+    L("pick: trying the next queued track %d", g_override);
+    return C_JUMP;
+}
+// Opens g_override (a pick). have: a song plays meanwhile (it goes on if nothing opens). C_JUMP: open (g_pre);
+// C_NONE: nothing opened; C_WAIT: looked for again once the library is in (bg_poll)
+static int pick_open(int have) {
+    char why[160];
+    while (g_override >= 0) {
+        int t = g_override; const source *s = g_t[t].src;
+        pre_close();
+        void *p = s->open(g_t[t].key, 0, why, sizeof why);
+        if (p) { g_pre = p; g_pre_src = s; g_pre_t = t; g_start_at = 0; pick_note(); g_pk.nq = -1; return C_JUMP; }
+        g_errors++;
+        L("track %d (%s %s): cannot open: %s", t, s->id, g_t[t].key, why);
+        if (!g_pk.reloaded && strstr(why, "HTTP 404") && !bg_reload()) {
+            g_pk.reloaded = 1; want_set(t); g_override = -1; g_ov_pick = 0;
+            L("track %d (%s): looking for it again once the library is in", t, g_t[t].label);
+            return have ? C_NONE : C_WAIT;
+        }
+        pick_failed(g_t[t].title);
+        if (pick_more(have) != C_JUMP) return C_NONE;
+    }
+    return C_NONE;
+}
+// The library loaded by itself is in (the player's thread): swapped in, then the song looked for. C_JUMP: g_override
+// is a pick to open (that song, or the queue's next); C_NONE: nothing to do (or nothing left: the note is out).
+static int bg_poll(int have) {
+    if (__atomic_load_n(&g_bg, __ATOMIC_ACQUIRE) != 2) {
+        if (!g_want.on || now_s() - g_want.at < 30) return C_NONE;
+        L("pick: the library is taking too long, %s not played", g_want.t.label);   // (it goes on loading)
+    } else {
+        pthread_join(g_bg_th, NULL);
+        g_bg = 0;
+        if (g_bg_n >= 0 && !g_bg_stale) lib_swap(g_bg_t, g_bg_n, g_bg_srcn, 0, "reload (by itself)");
+        else { L("reload (by itself): %s", g_bg_n < 0 ? "no source answered" : "a newer load came first"); for (int k = 0; k < g_bg_n; k++) free(g_bg_t[k].key); free(g_bg_t); }
+        g_bg_t = NULL;
+        if (!g_want.on) return C_NONE;
+        int k = find_song(&g_want.t, g_t, g_nt, -1);
+        if (k >= 0) {
+            L("track found again: %s is track %d (%s %s), trying it once more", g_want.t.label, k, g_t[k].src->id, g_t[k].key);
+            want_drop(); g_override = k; g_ov_pick = 1;
+            return C_JUMP;
+        }
+        L("pick: %s isn't in the library now", g_want.t.label);
+    }
+    pick_failed(g_want.t.title); want_drop();
+    return pick_more(have);
 }
 
 // ---------------- control protocol (PROTOCOL.md) ----------------
@@ -737,9 +942,11 @@ static int do_cmd(const char *c) {
         L("speaker: foot %d (%s), pad_car %d, volume %d, sync %d ms, car lead %d ms (ours %+d)", g_foot, out_name(g_foot_out), g_pad_car, g_foot_vol, g_sync_ms, g_car_lead, g_our_lead);
         return C_NONE;
     }
+    // play / playq / playalbum: a pick (pick_open). Track and album numbers from before a reload: lib_swap's g_xt / g_xa
     if (!strncmp(c, "playq ", 6)) {
         int j = atoi(c + 6);
         if (j < 0 || j >= g_nq) return C_NONE;
+        pick_begin(1, j); g_ov_pick = 1;
         g_override = g_q[j];
         memmove(g_q, g_q + j + 1, (size_t)(g_nq - j - 1) * sizeof g_q[0]);
         g_nq -= j + 1;
@@ -747,19 +954,24 @@ static int do_cmd(const char *c) {
         return C_JUMP;
     }
     if (!strncmp(c, "play ", 5)) {
-        int i = atoi(c + 5);
+        int i = atoi(c + 5), i0 = i;
+        if ((i = xl(g_xt, g_xt_n, i)) != i0) L("play track %d: track %d since the reload", i0, i);
         if (i < 0 || i >= g_nt) return C_NONE;
+        pick_begin(0, -1); g_ov_pick = 1;
         for (int k = 0; k < g_nt; k++) if (g_ord[k] == i) { g_pos = k; break; }
         g_override = i;
         L("play track %d", i);
         return C_JUMP;
     }
     if (!strncmp(c, "playalbum ", 10) || !strncmp(c, "enqueuealbum ", 13)) {   // "playalbum <a> <k>": its track k now, the rest queued
-        int play = c[0] == 'p', a = -1, k = 0;                                // (in place of the queue); "enqueuealbum <a>": all of it queued
+        int play = c[0] == 'p', a = -1, k = 0, a0;                            // (in place of the queue); "enqueuealbum <a>": all of it queued
         sscanf(c + (play ? 10 : 13), "%d %d", &a, &k);
+        a0 = a;
+        if ((a = xl(g_xa, g_xa_n, a)) != a0) L("album %d: album %d since the reload", a0, a);
         if (a < 0 || a >= g_na || k < 0 || k >= g_alb[a].n) return C_NONE;
         const struct album *al = &g_alb[a];
         if (play) {
+            pick_begin(1, -1); g_ov_pick = 1;
             g_nq = 0;
             for (int j = k + 1; j < al->n && g_nq < MAXQ; j++) g_q[g_nq++] = g_at[al->start + j];
             g_override = g_at[al->start + k];
@@ -772,7 +984,7 @@ static int do_cmd(const char *c) {
         return C_NONE;
     }
     if (!strncmp(c, "enqueue ", 8)) {
-        int i = atoi(c + 8);
+        int i = xl(g_xt, g_xt_n, atoi(c + 8));
         if (i >= 0 && i < g_nt && g_nq < MAXQ) { g_q[g_nq++] = i; notify("Queued: %.80s", g_t[i].label); }
         return C_NONE;
     }
@@ -846,9 +1058,10 @@ static int list_reply(const char *c, char *a, size_t an) {
         // "albums <off> <n> [<artist>]": "<total>" then "a<album>\t<name>\t<artist · n tracks>" lines;
         // "artists <off> <n>": "r<artist>\t<name>\t<n albums · n tracks>"; "album <a> <off> <n>": "t<k> <track>\t<title>\t<no · artist>"
         int off = 0, n = 8, x = -1, total, m;
-        if (c[5] == 's') sscanf(c + 6, "%d %d %d", &off, &n, &x);
-        else if (c[1] == 'r') sscanf(c + 7, "%d %d", &off, &n);
-        else { sscanf(c + 6, "%d %d %d", &x, &off, &n); if (x < 0 || x >= g_na) return snprintf(a, an, "0"); }
+        // (from before a reload: an artist or album number is matched to the new library; listing them again ends that)
+        if (c[5] == 's') { sscanf(c + 6, "%d %d %d", &off, &n, &x); if (x >= 0 && (x = xl(g_xr, g_xr_n, x)) < 0) return snprintf(a, an, "0"); xl_drop(&g_xa); }
+        else if (c[1] == 'r') { sscanf(c + 7, "%d %d", &off, &n); xl_drop(&g_xr); }
+        else { sscanf(c + 6, "%d %d %d", &x, &off, &n); x = xl(g_xa, g_xa_n, x); if (x < 0 || x >= g_na) return snprintf(a, an, "0"); }
         if (n > 12) n = 12;
         int arts = c[1] == 'r', alb = c[5] == ' ', byart = !arts && !alb && x >= 0 && x < g_nr;
         total = arts ? g_nr : alb ? g_alb[x].n : byart ? g_art[x].n : g_na;
@@ -874,6 +1087,7 @@ static int list_reply(const char *c, char *a, size_t an) {
     }
     int up = c[0] == 'u', off = 0, n = 8;
     sscanf(c + (up ? 6 : 3), "%d %d", &off, &n);
+    xl_drop(&g_xt);   // (the phone has the new track numbers now)
     if (n > 12) n = 12;
     int total = up ? g_nq + (g_nt > 1 ? g_nt - 1 : 0) : g_nt;
     int m = snprintf(a, an, "%d", total);
@@ -1121,6 +1335,16 @@ static int web_poll(void) {   // C_JUMP after a sign-in (the library changed), e
     close(s);
     return C_NONE;
 }
+#ifdef FM_TEST
+static const char *fm_test_cmd(void);   // the offline test's commands (tests/player.c), as if from the phone
+#endif
+static ssize_t ctl_recv(char *c, size_t n, struct sockaddr_in *from, socklen_t *fl) {
+#ifdef FM_TEST
+    const char *t = fm_test_cmd();
+    if (t) { size_t k = strlen(t) < n ? strlen(t) : n; memcpy(c, t, k); memset(from, 0, sizeof *from); return (ssize_t)k; }
+#endif
+    return g_ctl < 0 ? -1 : recvfrom(g_ctl, c, n, MSG_DONTWAIT, (struct sockaddr *)from, fl);
+}
 static int poll_cmd(void) {
     int r = C_NONE;
     if ((r = web_poll()) != C_NONE) return r;
@@ -1129,8 +1353,7 @@ static int poll_cmd(void) {
     struct sockaddr_in from;
     socklen_t fl = sizeof from;
     ssize_t n;
-    while (r == C_NONE && g_ctl >= 0 &&
-           (n = recvfrom(g_ctl, c, sizeof c - 1, MSG_DONTWAIT, (struct sockaddr *)&from, &fl)) > 0) {
+    while (r == C_NONE && (n = ctl_recv(c, sizeof c - 1, &from, &fl)) > 0) {
         if (n >= 5 && !memcmp(c, "login", 5)) {
             if (from.sin_addr.s_addr == htonl(INADDR_LOOPBACK)) {
                 if (n > JF_LOGIN_MAX + 2) jf_error("Jellyfin login command too long");
@@ -1244,24 +1467,39 @@ static int poll_cmd(void) {
             m = snprintf(a, sizeof a, k ? "err %s" : "ok", k == -2 ? "vehicle" : k == -9 ? "game" : "failed");
         }
         else if (!strncmp(c, "diag", 4)) m = diag(a, sizeof a);
-        else if (!strncmp(c, "rumble", 6)) {   // "rumble" (stats), "rumble on|off", "rumble <strength 1..100>", "rumble lead <car ms> <foot ms>"
-            const char *x = c + 6; while (*x == ' ') x++;
+        else if (!strncmp(c, "haptics", 7) || !strncmp(c, "rumble", 6)) {   // HD Haptics ("rumble": the 0.3.1 phone app's name):
+            // "haptics" (stats), "haptics on|off", "haptics <strength 1..100>" (turns it on), "haptics lead <car ms> <foot ms>",
+            // "haptics sync <ms>" (> 0: the controller later), "haptics port" (the game's haptics port now),
+            // "haptics vehicle on|off" (only from vehicles' radios), "haptics rec <s>" (record what the controller gets; 0: stop)
+            const char *x = c + (c[0] == 'h' ? 7 : 6); while (*x == ' ') x++;
             char v[24];
-            if (!strncmp(x, "lead", 4)) { sscanf(x + 4, "%d %d", &g_rumble_lead[0], &g_rumble_lead[1]); rumble_lead(g_rumble_lead[0], g_rumble_lead[1]);
-                                          snprintf(v, sizeof v, "%d,%d", g_rumble_lead[0], g_rumble_lead[1]); save_setting("rumble_lead_ms", v); }
-            else if (*x) {
-                if (!strncmp(x, "on", 2)) g_rumble = 1; else if (!strncmp(x, "off", 3)) g_rumble = 0;
-                else { g_rumble_str = atoi(x); g_rumble_str = g_rumble_str < 1 ? 1 : g_rumble_str > 100 ? 100 : g_rumble_str; g_rumble = 1;
-                       snprintf(v, sizeof v, "%d", g_rumble_str); save_setting("rumble_strength", v); }
-                save_setting("rumble", g_rumble ? "1" : "0");
-                rumble_set(g_rumble, g_rumble_str);
+            if (!strncmp(x, "lead", 4)) { sscanf(x + 4, "%d %d", &g_hap_lead[0], &g_hap_lead[1]); haptics_lead(g_hap_lead[0], g_hap_lead[1]);
+                                          snprintf(v, sizeof v, "%d,%d", g_hap_lead[0], g_hap_lead[1]); save_setting("haptics_lead_ms", v); }
+            else if (!strncmp(x, "sync", 4)) { g_hap_sync = atoi(x + 4); haptics_sync(g_hap_sync); snprintf(v, sizeof v, "%d", g_hap_sync); save_setting("haptics_sync_ms", v); }
+            else if (!strncmp(x, "port", 4)) { if (g_game_ok) haptics_port_text(a, sizeof a); else snprintf(a, sizeof a, "no game"); }
+            else if (!strncmp(x, "rec", 3)) haptics_rec(atoi(x + 3), "/data/fruitymusic", a, sizeof a);   // "haptics rec <s>": a recording for videos
+            else if (!strncmp(x, "vehicle", 7)) {
+                const char *y = x + 7; while (*y == ' ') y++;
+                if (!strncmp(y, "on", 2) || !strncmp(y, "off", 3)) {
+                    g_hap_veh = !strncmp(y, "on", 2); save_setting("haptics_vehicle", g_hap_veh ? "1" : "0");
+                    haptics_vehicle(g_hap_veh); L("haptics: vehicle only %s", g_hap_veh ? "on" : "off");
+                }
             }
-            rumble_stats(a, sizeof a); m = (int)strlen(a);
+            else if (*x) {
+                if (!strncmp(x, "on", 2)) g_haptics = 1; else if (!strncmp(x, "off", 3)) g_haptics = 0;
+                else { g_hap_str = atoi(x); g_hap_str = g_hap_str < 1 ? 1 : g_hap_str > 100 ? 100 : g_hap_str; g_haptics = 1;
+                       snprintf(v, sizeof v, "%d", g_hap_str); save_setting("haptics_strength", v); }
+                save_setting("haptics", g_haptics ? "1" : "0");
+                haptics_set(g_haptics, g_hap_str);
+                L("haptics: %s, strength %d%%", g_haptics ? "HD Haptics on" : "off", g_hap_str);
+            }
+            if (strncmp(x, "port", 4) && strncmp(x, "rec", 3)) haptics_stats(a, sizeof a);
+            m = (int)strlen(a);
         }
         else if (!strncmp(c, "spk", 3))   // the speaker settings (phone app's Settings page)
-            m = snprintf(a, sizeof a, "foot %d out %s padcar %d vol %d sync %d svc %d carlead %d pocket %d mode %d radio %d veh %d media %d split %d mf %d mc %d overall %d pad %d psvc %d muffle %d car %d live %d", g_foot,
+            m = snprintf(a, sizeof a, "foot %d out %s padcar %d vol %d sync %d svc %d carlead %d pocket %d mode %d radio %d veh %d media %d split %d mf %d mc %d overall %d pad %d psvc %d muffle %d car %d live %d bass %d hveh %d", g_foot,
                          out_name(g_foot_out), g_pad_car, g_foot_vol, g_sync_ms, spk_connected(), g_car_lead, g_pocket, spk_mode(),
-                         g_game_ok ? pt_radio_on() : -1, g_game_ok ? pt_in_vehicle() : 0, g_media, g_split, g_lvl_foot, g_lvl_car, g_overall, g_pad_pct / 10, spk_version() >= 7, g_headphone_muffle, g_car, g_live);
+                         g_game_ok ? pt_radio_on() : -1, g_game_ok ? pt_in_vehicle() : 0, g_media, g_split, g_lvl_foot, g_lvl_car, g_overall, g_pad_pct / 10, spk_version() >= 7, g_headphone_muffle, g_car, g_live, g_haptics ? g_hap_str : 0, g_hap_veh);
         if (m >= 0) {
             if (m > (int)sizeof a - 1) m = (int)sizeof a - 1;
             sendto(g_ctl, a, (size_t)m, 0, (struct sockaddr *)&from, fl);
@@ -1394,7 +1632,13 @@ static int poll_game(void) {
         }
     }
     if (g_game_ok) { game_catwatch_tick(); game_dancewatch_tick(); }
-    rumble_active(g_game_ok && g_heard && !g_paused && !pt_game_paused());
+    int bass = HAPTICS_OFF;
+    if (g_game_ok && !pt_game_paused() && g_media != 0) {
+        if (pt_radio_on() && !pt_ours()) bass = HAPTICS_STATION;
+        else if (g_heard && !g_paused) bass = HAPTICS_LIBRARY;
+    }
+    haptics_active(bass);
+    haptics_tick(t, g_haptics && g_game_ok);
     if (t - g_follow_t >= 0.05) {   // getting in / out: checked 20 times a second (the switch is heard at once)
         g_follow_t = t;
         int v = pt_in_vehicle();
@@ -1413,6 +1657,7 @@ static int poll_game(void) {
             // car's last station, or the on-foot one's). Retried for 3 s; a station change of your own in that time wins
             static int veh = -1; static uint64_t last_st, carry; static double sw_t; static int tries;
             int on = pt_radio_on(); uint64_t tn = game_tuned();
+            int got_out = veh == 1 && !v;
             if (veh >= 0 && v != veh) {
                 carry = last_st; sw_t = t; tries = 0; L("follow: %s, carry %llx", v ? "in a vehicle" : "on foot", (unsigned long long)carry);
                 if (g_place_off) g_place_t = t;          // Off here too (on foot and in a vehicle): this radio off as well
@@ -1422,6 +1667,52 @@ static int poll_game(void) {
             }
             veh = v;
             split_tick(v);
+            {   // On foot Off, out of a car playing ours: it keeps playing from the parked car (parked.h)
+                static parked pk; static int armed, pk_car; static double arm_t, pk_t; static float pk_d = -1;
+                // (the car's own radio decides, not the player's tuned station: getting out, that one reads "tuned away"
+                // a few hundred ms before we see you're out, while the car plays on)
+                if (v && t - arm_t >= 0.2) {
+                    arm_t = t; int was = armed;
+                    armed = game_parked_arm(g_station) && !g_user_pause;
+                    if (armed != was) L("parked car: %s", armed ? "this car's radio plays ours (it goes on if you get out)" : "this car's radio isn't on ours");
+                }
+                static int last_foot = -1; int foot_off = last_foot == 1 && !g_foot && !v; last_foot = g_foot;
+                if (pk.state != PK_NONE || got_out || foot_off) {
+                    if (!v && (got_out || foot_off || t - pk_t >= 0.2)) { pk_t = t; float d; pk_car = game_parked(g_station, &d); if (d >= 0) pk_d = d; }   // (5x a second)
+                    pk_in in = { v, got_out, g_foot, g_car, armed, g_user_pause, v ? -3 : pk_car, pt_active(), on, foot_off };
+                    int a = pk_step(&pk, &in, t);
+                    if (a & PK_A_START) {
+                        g_place_off = 1; g_place_t = t; carry = 0; g_place_resume = 0;
+                        if (got_out) L("out of the car: it keeps playing %s (on foot is Off; the parked car %.1f m away)", APP_NAME, pk_d);
+                        else L("on foot set to Off: the parked car %.1f m away keeps playing %s, only the on-foot radio goes off", pk_d, APP_NAME);
+                    }
+                    else if (foot_off && pk.state == PK_NONE) L("on foot set to Off: the car you left isn't playing %s (%d), so the music pauses", APP_NAME, pk_car);
+                    if (a & PK_A_FOOT_OFF) { if (!game_foot_radio(0)) L("out of the car: the on-foot radio off (on foot is Off)"); }
+                    if (a & PK_A_PAUSE) {
+                        static const char *why[] = { "", "gone (despawned, or its radio left our station)", "its radio went off",
+                                                     "retuned to another station", "out of earshot (no sound of ours for 3 s)" };
+                        L("parked car %s%s: paused", pk.why == PK_WHY_FAR ? "" : "stopped playing ours: ", why[pk.why < 5 ? pk.why : 0]);
+                        g_user_pause = 1; g_pause_hand = 1; apply_pause(); g_place_resume = 1;
+                    } else if ((a & PK_A_END) && pk.why <= PK_WHY_RETUNED) {
+                        L("parked car stopped playing ours (%s): stays paused", pk.why == PK_WHY_RETUNED ? "retuned" : pk.why == PK_WHY_OFF ? "radio off" : "gone");
+                    }
+                    if (a & PK_A_PLAY) {
+                        L("parked car in earshot again (%.0f m): playing", pk_d);
+                        if (g_user_pause) { g_user_pause = 0; g_pause_hand = 0; apply_pause(); }
+                        g_place_resume = 0;
+                    }
+                    if ((a & PK_A_END) && pk.why == PK_WHY_IN) L("back in %s", game_parked_same() ? "the parked car: still on our station" : "a vehicle (not the parked one)");
+                    if ((a & PK_A_END) && pk.why == PK_WHY_HAND) L("played by hand away from the parked car: plays on (on foot is Off)");
+                    if (a & PK_A_FOOT_ON) {   // (the Off block below plays it again if we paused it)
+                        int r = game_follow(g_station, 0);
+                        L("on foot is On again: the on-foot radio plays %s (%d)", APP_NAME, r);
+                    }
+                    if (a & PK_A_END) { game_parked_drop(); pk_d = -1; }
+                }
+                // the radio feed keeps the parked car's stream ours whatever the player's radio does: from the car you
+                // are getting out of (passthru sees you out before this does) to the end of parked mode
+                pt_keep(v ? armed : pk.state != PK_NONE);
+            }
             {   // Settings "Off" for where you are: the music pauses and that radio goes off (retried 3 s: getting in, the
                 // game turns the vehicle's radio on itself); where it's on again, the music plays again if this paused it
                 int off = v ? !g_car : !g_foot;
@@ -1476,15 +1767,32 @@ static int poll_game(void) {
 }
 
 // commands and game while the queue is full or paused; returns a command, or C_NONE when there is room
+// The checks (commands, the game) at most every 20 ms while the queue fills: each one waits on the kernel lock the
+// ring writer keeps busy, and run before every packet they held the fill under the playing rate (gaps in the music).
+static struct { double t0, sum, mx; long n; } g_pollst;   // check time, logged every 30 s
 static int wait_room(void) {
+    static double poll_t;
     for (;;) {
-        int c = poll_cmd();
-        if (!c) c = poll_game();
-        if (c) return c;
+        double t0 = now_s();
+        if (pt_buffered() >= HIGH || t0 - poll_t >= 0.02) {
+            poll_t = t0;
+            int c = poll_cmd();
+            if (!c) c = poll_game();
+            if (!c) c = bg_poll(1);   // (the library loaded by itself: a picked song found again)
+            double d = now_s() - t0;
+            g_pollst.sum += d; g_pollst.n++; if (d > g_pollst.mx) g_pollst.mx = d;
+            if (!g_pollst.t0) g_pollst.t0 = t0;
+            if (t0 - g_pollst.t0 >= 30) {
+                L("music feed: checks took %.1f ms on average, %.1f ms at most (%ld), queued %.2f s",
+                  g_pollst.sum * 1000 / g_pollst.n, g_pollst.mx * 1000, g_pollst.n, pt_buffered() / (double)RATE);
+                g_pollst.t0 = t0; g_pollst.sum = g_pollst.mx = 0; g_pollst.n = 0;
+            }
+            if (c) return c;
+        }
         static double sv_t; double t = now_s();
         if (t - sv_t >= 5) { sv_t = t; save_resume(0); }
         if (g_paused) { usleep(20000); continue; }
-        if (g_live_sync && (c = live_join())) return c;
+        { int c; if (g_live_sync && (c = live_join())) return c; }
         g_lastq = pt_buffered();
         if (g_lastq < HIGH) return C_NONE;
         usleep(20000);
@@ -1492,6 +1800,74 @@ static int wait_room(void) {
 }
 
 static int g_open_failed;   // play() returned because the track would not open
+// A command while a song plays. A pick (or next with a queue) is opened first: if nothing opens, C_NONE (the song
+// plays on), else C_JUMP (g_pre). Others as they are.
+static int pick_take(int cmd) {
+    if (cmd == C_NEXT && g_nq) {
+        pick_begin(0, -1); g_override = g_q[0]; g_ov_pick = 1; cmd = C_JUMP;
+        memmove(g_q, g_q + 1, (size_t)(g_nq - 1) * sizeof g_q[0]); g_nq--;
+        L("next: queued track %d", g_override);
+    }
+    if (cmd != C_JUMP || !g_ov_pick) return cmd;
+    return pick_open(1);
+}
+// nothing plays while a picked song is looked for again (the library loading): commands and the game meanwhile
+static int wait_find(void) {
+    for (;;) {
+        int c = poll_cmd();
+        if (!c) c = poll_game();
+        if (c) { if (c != C_JUMP) want_drop(); return c; }   // (a new pick drops it itself: pick_begin)
+        if ((c = bg_poll(0)) || !g_want.on) return c;
+        usleep(20000);
+    }
+}
+// The stream is read on its own thread, up to 3 s ahead: the checks in wait_room (the game, through the kernel lock)
+// can take tens of ms, and read in the same loop they kept the radio's queue from filling (gaps, crackle).
+#define RD_CAP (RATE * 3)
+static struct {
+    const source *src; void *p; pthread_t th; int on; long last;   // last: what read returned at the end (0, <0)
+    atomic_int stop, done; atomic_long w, r;                        // frames, from 0 at each open
+    int16_t q[RD_CAP * 2];
+} g_rdr;
+static void *rdr_main(void *a) {
+    static int16_t tmp[PKT * 2];
+    while (!atomic_load(&g_rdr.stop)) {
+        long w = atomic_load(&g_rdr.w);
+        if (w - atomic_load(&g_rdr.r) > RD_CAP - PKT) { usleep(5000); continue; }
+        long k = g_rdr.src->read(g_rdr.p, tmp, PKT);
+        if (k <= 0) { g_rdr.last = k; atomic_store(&g_rdr.done, 1); break; }
+        for (long j = 0; j < k; j++) { long s = (w + j) % RD_CAP; g_rdr.q[2 * s] = tmp[2 * j]; g_rdr.q[2 * s + 1] = tmp[2 * j + 1]; }
+        atomic_store(&g_rdr.w, w + k);
+    }
+    return a;
+}
+static void rdr_start(const source *src, void *p) {
+    g_rdr.src = src; g_rdr.p = p; g_rdr.last = 0;
+    atomic_store(&g_rdr.stop, 0); atomic_store(&g_rdr.done, 0); atomic_store(&g_rdr.w, 0); atomic_store(&g_rdr.r, 0);
+    pthread_attr_t at; pthread_attr_init(&at); pthread_attr_setstacksize(&at, 512 * 1024);
+    g_rdr.on = !pthread_create(&g_rdr.th, &at, rdr_main, NULL);
+    pthread_attr_destroy(&at);
+    if (!g_rdr.on) L("stream reader: thread could not start, reading in the player loop");
+}
+static void rdr_stop(void) {   // (before the stream is closed)
+    if (!g_rdr.on) return;
+    atomic_store(&g_rdr.stop, 1);
+    pthread_join(g_rdr.th, NULL);
+    g_rdr.on = 0;
+}
+// up to n frames read ahead. 0 with *wait: nothing yet; else as src->read (0 the end, <0 an error) once all is taken
+static long rdr_get(int16_t *out, long n, int *wait) {
+    *wait = 0;
+    if (!g_rdr.on && !atomic_load(&g_rdr.done)) return g_rdr.src->read(g_rdr.p, out, n);   // (no thread)
+    int done = atomic_load(&g_rdr.done);   // (before w: once done, w is final)
+    long r = atomic_load(&g_rdr.r), have = atomic_load(&g_rdr.w) - r;
+    if (have <= 0) { *wait = !done; return done ? g_rdr.last : 0; }
+    long k = n < have ? n : have;
+    for (long j = 0; j < k; j++) { long s = (r + j) % RD_CAP; out[2 * j] = g_rdr.q[2 * s]; out[2 * j + 1] = g_rdr.q[2 * s + 1]; }
+    atomic_store(&g_rdr.r, r + k);
+    return k;
+}
+
 static int play(int i) {
     const source *src = g_t[i].src;
     static char key[512];             // (a reload during the track frees g_t's strings)
@@ -1506,11 +1882,14 @@ static int play(int i) {
     int at0 = g_start_at; g_start_at = 0;
     if (secs > 0 && at0 >= secs) at0 = secs > 2 ? secs - 2 : 0;
     g_cur_open = 0; g_open_failed = 0;
+    void *p;
+    if (g_pre && g_pre_t == i) { p = g_pre; g_pre = NULL; g_pre_t = -1; at0 = 0; }   // a pick, opened already (pick_open)
+    else { pre_close(); p = src->open(key, at0, why, sizeof why); }
     g_outf = (long long)at0 * RATE; g_lastq = 0;
-    void *p = src->open(key, at0, why, sizeof why);
-    if (!p) {
+    if (!p) {   // (not a pick: the order or the live radio skip it)
         g_errors++; g_open_failed = 1;
         L("track %d (%s %s): cannot open: %s", i, src->id, key, why);
+        if (strstr(why, "HTTP 404")) bg_reload();   // (the library is out of date: in again for next time)
         for (int k = 0; k < 10; k++) { int c = poll_cmd(); if (!c) c = poll_game(); if (c) return c; usleep(50000); }
         return C_NEXT;
     }
@@ -1522,13 +1901,16 @@ static int play(int i) {
     if (g_track_notify && pt_active()) notify("\xe2\x99\xaa %s", g_title);
     save_resume(0);
     static int16_t buf[PKT * 2];
+    rdr_start(src, p);
     int cmd = C_NONE, again = 0;
     long long ok_from = g_outf, held_at = -1;   // since the last reopen; where a long hold (paused, not heard) ended
     for (;;) {
         double w0 = now_s();
-        if ((cmd = wait_room())) break;
+        if ((cmd = wait_room()) && (cmd = pick_take(cmd))) break;
         if (now_s() - w0 > 10) held_at = g_outf;   // (the stream sat unread: a server may have dropped it meanwhile)
-        long k = src->read(p, buf, PKT);
+        int wait;
+        long k = rdr_get(buf, PKT, &wait);
+        if (wait) { usleep(2000); continue; }   // (the reader is behind: the network)
         // cut short (an error, or a server dropped a stream held while nobody listened): on from there. The length
         // known: anything short of it; unknown: an end right after a hold (if it really was the end, the reopened
         // stream ends at once and the next track plays)
@@ -1536,10 +1918,10 @@ static int play(int i) {
         if (cut && again < 3) {
             int at = (int)(g_outf / RATE);
             L("track %d: stream %s at %d of %d s: opening it again from there", i, k < 0 ? "error" : "ended", at, secs);
-            src->close(p);
+            rdr_stop(); src->close(p);
             p = src->open(key, at, why, sizeof why);
             again++; held_at = -1; ok_from = g_outf;
-            if (p) continue;
+            if (p) { rdr_start(src, p); continue; }
             L("track %d: cannot open again: %s", i, why);
             g_errors++; g_cur_open = 0; g_open_failed = 1;
             return C_NEXT;
@@ -1550,7 +1932,7 @@ static int play(int i) {
         g_outf += k;
         if (again && g_outf - ok_from > 30LL * RATE) again = 0;   // (playing on fine: a later drop gets its tries again)
     }
-    src->close(p);
+    rdr_stop(); src->close(p);
     return cmd;
 }
 
@@ -1563,6 +1945,51 @@ static int idle(void) {
         if (g_nt) return C_NONE;
         usleep(50000);
     }
+}
+
+// The player: track after track until stop. A pick with nothing playing (the last song ended, or won't open) is opened
+// first too (pick_open): one that won't open is never swapped for another song without a note.
+static int player_loop(void) {
+    int c = C_NONE;
+    for (;;) {
+        if (!g_nt && (c = idle())) break;
+        if (g_override >= 0 && g_ov_pick && g_pre_t != g_override) {
+            c = pick_open(0);
+            if (c == C_WAIT) c = wait_find();
+            if (c == C_STOP || c == C_GONE) break;
+            if (c == C_JUMP) continue;   // (open; or a new pick: opened first)
+            g_override = -1; g_ov_pick = 0;   // nothing opened (or next / previous meanwhile): the live radio / the order
+        }
+        if (g_live && g_override < 0) { struct lpos p; long long x = l_clock(); l_at(x, &p); g_override = p.t; g_start_at = (int)((x - p.start) / 1000); live_anchor(&p); }
+        int i = g_override >= 0 ? g_override : g_ord[g_pos];
+        g_cur_pick = g_override >= 0 && g_ov_pick;
+        g_override = -1; g_ov_pick = 0;
+        g_cur = i;
+        c = play(i);
+        if (c == C_STOP || c == C_GONE) break;
+        if (c == C_NEXT || c == C_PREV || c == C_JUMP) { pt_flush(); spk_flush(); haptics_flush(); }
+        if (c == C_JUMP) continue;
+        static int fails; fails = g_open_failed ? fails + 1 : 0;   // (live: one broken track is skipped like R2; while a
+                                                                   // server is down the clock isn't run on track by track)
+        int qdone = 0;
+        if (c != C_PREV && g_nq) {   // the queue's next: a pick (the song before ended, or won't open)
+            pick_begin(0, -1); g_ov_pick = 1;
+            g_override = g_q[0]; memmove(g_q, g_q + 1, (size_t)(g_nq - 1) * sizeof g_q[0]); g_nq--;
+            c = pick_open(0);
+            if (c == C_WAIT) c = wait_find();
+            if (c == C_STOP || c == C_GONE) break;
+            if (c == C_JUMP) continue;
+            g_override = -1; g_ov_pick = 0; qdone = 1;   // nothing in the queue opened: on as without one
+        }
+        if (g_live && (c == C_PREV || !g_nq || qdone)) {
+            if (g_open_failed) L("live: track %d won't open, skipping it", i);
+            live_next(g_cur, c == C_PREV ? -1 : 1, fails > 1);
+            continue;
+        }
+        if (c == C_PREV) { if (i == g_ord[g_pos]) g_pos = (g_pos + g_nt - 1) % g_nt; }
+        else g_pos = (g_pos + 1) % g_nt;
+    }
+    return c;
 }
 
 void kwrap_enable(void);
@@ -1608,7 +2035,7 @@ int main(void) {
     srand((unsigned)time(NULL));
     g_t = calloc(MAXT, sizeof *g_t);
     if (!g_t) { L("out of memory"); return 1; }
-    int n = load_library(g_t, NULL, NULL);
+    int n = load_library(g_t, NULL, NULL, g_src_n);
     if (n >= 0) { g_nt = n; g_lib_ok = 1; build_index(); }   // (the count goes in the radio wheel notification: this runs at the game's launch)
     else notify("%s: no music found. Open the phone app for setup.", APP_NAME);
     set_order(g_shuffle, -1);
@@ -1642,14 +2069,14 @@ int main(void) {
         fb_station_desc d = { .slug = "fruitymusic", .id = "main", .name = APP_NAME, .log = L,
                               .flags = FB_STATION_PAD | (strchr(g_skip, 'b') ? 0 : FB_STATION_BLANK_SONG) };
         int r = FB_STATION_NOGAME;
-        int prompted = 0;
+        double prompt_at = now_s() + 60;
         while (r == FB_STATION_NOGAME || r == FB_STATION_BUSY) {
             r = fb_station_open(&d, &g_fbst);
             if (r != FB_STATION_NOGAME && r != FB_STATION_BUSY) break;
             if (!game_alive()) { L("game: gone while waiting for the radio"); return 0; }
-            if (!prompted) {
+            if (prompt_at > 0 && now_s() >= prompt_at) {
                 notify("Open the in-game phone once to add %s to the radio wheel", APP_NAME);
-                prompted = 1;
+                prompt_at = 0;
             }
             for (int w = 0; w < 30; w++) { if (poll_cmd() == C_STOP) { L("stopped"); return 0; } usleep(100000); }
             if (!game_alive()) { L("game: gone while waiting for the radio"); return 0; }
@@ -1675,8 +2102,9 @@ int main(void) {
     L("output: the game's radio, pid %d", (int)game_pid());
     apply_spk();
     if (spk_start(L)) L("speaker: thread could not start");
-    rumble_set(g_rumble, g_rumble_str); rumble_lead(g_rumble_lead[0], g_rumble_lead[1]);
-    if (rumble_start(L)) L("rumble: thread could not start");
+    haptics_set(g_haptics, g_hap_str); haptics_lead(g_hap_lead[0], g_hap_lead[1]); haptics_sync(g_hap_sync); haptics_vehicle(g_hap_veh);
+    if (haptics_start(L)) L("haptics: thread could not start");
+    else L("haptics: %s, strength %d%%%s", g_haptics ? "HD Haptics on" : "off", g_hap_str, g_hap_veh ? ", vehicle only" : "");
 
     {   // the song the last run played (resume.txt), from where it was: always (a stop and start, the next game); and
         // playing if it played in this same game moments ago (an update). Live radio: what's on now instead (the loop)
@@ -1702,24 +2130,7 @@ int main(void) {
     }
     live_load();   // live radio's clock shift and the song it last played
     if (g_live) { L("live radio on (clock %+lld s, last track %.40s)", g_live_ms / 1000, g_anc_key[0] ? g_anc_key : "none"); live_fill("start"); }
-    int c = C_NONE;
-    for (;;) {
-        if (!g_nt && (c = idle())) break;
-        if (g_live && g_override < 0) { struct lpos p; long long x = l_clock(); l_at(x, &p); g_override = p.t; g_start_at = (int)((x - p.start) / 1000); live_anchor(&p); }
-        int i = g_override >= 0 ? g_override : g_ord[g_pos];
-        g_override = -1;
-        g_cur = i;
-        c = play(i);
-        if (c == C_STOP || c == C_GONE) break;
-        if (c == C_NEXT || c == C_PREV || c == C_JUMP) { pt_flush(); spk_flush(); rumble_flush(); }
-        if (c == C_JUMP) continue;
-        static int fails; fails = g_open_failed ? fails + 1 : 0;   // (live: one broken track is skipped like R2; while a
-                                                                   // server is down the clock isn't run on track by track)
-        if (g_live && (c == C_PREV || !g_nq)) { live_next(g_cur, c == C_PREV ? -1 : 1, fails > 1); continue; }
-        if (c == C_PREV) { if (i == g_ord[g_pos]) g_pos = (g_pos + g_nt - 1) % g_nt; }
-        else if (g_nq) { g_override = g_q[0]; memmove(g_q, g_q + 1, (size_t)(g_nq - 1) * sizeof g_q[0]); g_nq--; }
-        else g_pos = (g_pos + 1) % g_nt;
-    }
+    int c = player_loop();
     save_resume(1);   // the next copy goes on from here (playing, if this one was and it's the same game)
     pt_flush();
     spk_stop();
