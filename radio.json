@@ -1,9 +1,9 @@
 {
   "slug": "fruityfish_radio",
   "name": "FruityMusic radio",
-  "version": "0.3.1",
+  "version": "0.3.2",
   "description": "Radio on foot and on the DualSense, plus Jellyfin, Plex and local music",
-  "changes": "HD Haptics for your music and game stations, everywhere or only from vehicles. Turn it on in FruityMusic Settings",
+  "changes": "Fixed the game crashing on a save load with FruityMusic's station on the wheel. Restart the game after updating",
   "kind": "payload",
   "start": "game",
   "stop": "clean",

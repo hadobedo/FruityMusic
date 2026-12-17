@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.4.1
+
+- **Fixed the game crashing when you load a save with FruityMusic's station on the radio wheel.** Update both FruityMusic and FruityMusic radio, then restart the game ([FruitBasket#14](https://github.com/hadobedo/FruitBasket/pull/14), thanks rigid94)
+- Built on [FruitBasket 0.3.3](https://github.com/hadobedo/FruitBasket/releases/tag/v0.3.3), which also fixes the phone's home screen icons sometimes getting stuck
+
 ## 0.4.0
 
 - **HD Haptics!** It replaces the bass rumble from 0.3.0 and is off by default. Turn it on in Settings (20% to 100%) and your DualSense should rumble along with the bass and kicks of the radio, your music and GTA VI's stations, on top of the game's own haptics. Other music in the world doesn't count. Turn on **Haptics only from vehicles** to feel it only from a car's radio, fading as you walk away
