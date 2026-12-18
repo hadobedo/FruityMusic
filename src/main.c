@@ -2012,6 +2012,12 @@ static void station_tick(int reset) {   // every 0.25 s: the station's state and
     double t = now_s();
     if (!g_lv || t - tick < 0.25) return;
     tick = t; char why[120]; int s = live_state(g_lv, why, sizeof why), q = live_title(g_lv, NULL, 0);
+    static double st_t; static long st_got = -1;                    // every 30 s: how the station keeps up
+    if (t - st_t >= 30 || st_got < 0) {
+        live_stats ls; live_stat(g_lv, &ls);
+        if (st_got >= 0 && ls.got >= st_got) L("inet: %.1f s buffered, ran dry %ld times, %ld connections lost, %.0f kbit/s in", ls.ahead, ls.dry, ls.drops, (ls.got - st_got) * 8 / 1000.0 / (t - st_t));
+        st_t = t; st_got = ls.got;
+    }
     if (strcmp(g_ist_state, N[s]) || strcmp(g_ist_why, why) || q != seq) {
         if (strcmp(g_ist_state, N[s])) L("inet: %s%s%s", N[s], why[0] ? ": " : "", why);
         snprintf(g_ist_state, sizeof g_ist_state, "%s", N[s]); snprintf(g_ist_why, sizeof g_ist_why, "%s", why);
