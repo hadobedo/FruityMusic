@@ -1811,19 +1811,22 @@ static int poll_game(void) {
 // commands and game while the queue is full or paused; returns a command, or C_NONE when there is room
 // The checks (commands, the game) at most every 20 ms while the queue fills: each one waits on the kernel lock the
 // ring writer keeps busy, and run before every packet they held the fill under the playing rate (gaps in the music).
+// The 20 ms count from the end of a check: in a car a check can take 80 ms, and counted from its start the next one
+// came after a single packet (11 ms of music a check: choppy). Running low (under half the queue), 60 ms of filling.
 static struct { double t0, sum, mx; long n; } g_pollst;   // check time, logged every 30 s
 static void station_tick(int reset);   // (the station's state and song on the phone, while nothing is heard too)
 static int wait_room(void) {
     static double poll_t;
     for (;;) {
         double t0 = now_s();
-        if (pt_buffered() >= HIGH || t0 - poll_t >= 0.02) {
-            poll_t = t0;
+        long qd = pt_buffered();
+        if (qd >= HIGH || t0 - poll_t >= (qd < HIGH / 2 ? 0.06 : 0.02)) {
             int c = poll_cmd();
             if (!c) c = poll_game();
             if (!c) c = bg_poll(1);   // (the library loaded by itself: a picked song found again)
             double d = now_s() - t0;
             g_pollst.sum += d; g_pollst.n++; if (d > g_pollst.mx) g_pollst.mx = d;
+            poll_t = now_s();   // (from its end: see above)
             if (!g_pollst.t0) g_pollst.t0 = t0;
             if (t0 - g_pollst.t0 >= 30) {
                 L("music feed: checks took %.1f ms on average, %.1f ms at most (%ld), queued %.2f s",
