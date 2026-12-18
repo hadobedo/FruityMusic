@@ -1922,7 +1922,7 @@ static int play(int i) {
     snprintf(g_title, sizeof g_title, "%s", g_t[i].label);
     snprintf(g_artist, sizeof g_artist, "%s", g_t[i].artist);
     snprintf(g_song, sizeof g_song, "%s", g_t[i].title);
-    if (g_cover) cover_track(src, key, g_t[i].album_key);
+    if (g_cover) cover_track(src, key, g_t[i].album_key, g_t[i].label);
     update_label();
     int at0 = g_start_at; g_start_at = 0;
     if (secs > 0 && at0 >= secs) at0 = secs > 2 ? secs - 2 : 0;
@@ -2027,7 +2027,7 @@ static int play_station(void) {
         inet_playing(&g_ist);
         char sub[48]; L("inet: %s (%s) %s", g_ist.name, inet_sub(&g_ist, sub, sizeof sub), g_ist.url);
         station_open();
-        if (g_cover) cover_track(&src_inet, g_ist.favicon[0] ? g_ist.favicon : "-", "");
+        if (g_cover) cover_track(&src_inet, g_ist.favicon[0] ? g_ist.favicon : "-", "", g_ist.name);
         g_outf = 0; g_lastq = 0;
         station_tick(1);
         station_text();
