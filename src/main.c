@@ -30,6 +30,8 @@
 #include "radio/passthru.h"
 #include "radio/haptics.h"
 #include "parked.h"
+#include "inet/inet.h"
+#include "inet/live.h"
 
 // HD Haptics (radio.txt haptics=, haptics_strength=): off (the default) or on with a strength. No rumble fallback: the
 // old SET_CONTROL_SHAKE path (rumble.c) is never started; only its detector runs, inside the waveform (hwave.c)
@@ -44,7 +46,8 @@ static int g_hap_veh = 0;   // haptics_vehicle=1: only from vehicles' radios, fa
 #define PKT   512                   // frames per push
 #define HIGH  (RATE * 8 / 10)       // keep ~0.8 s queued for the radio
 
-enum { C_NONE, C_NEXT, C_PREV, C_STOP, C_JUMP, C_GONE, C_WAIT };   // C_JUMP: play g_override next; C_GONE: the game exited;
+enum { C_NONE, C_NEXT, C_PREV, C_STOP, C_JUMP, C_GONE, C_WAIT, C_INET };   // C_JUMP: play g_override next; C_GONE: the game exited;
+                                                                  // C_INET: internet radio starts, changes station or ends (g_inet_go);
                                                                   // C_WAIT: a picked track is looked for again (pick_open)
 
 // ---------------- log, notifications ----------------
@@ -632,6 +635,13 @@ static double g_follow_t;
 static int g_heard = 1;              // the queue drains: someone plays it (else: another station, radio off, the pause menu)
 static const char *state_str(void) { return g_paused ? "paused" : g_heard ? "playing" : "idle"; }
 static char g_title[330], g_artist[160], g_song[200];   // now playing: "Artist - Title", and the two parts
+// Internet radio (inet/): a station plays instead of the music (play_station). It never enters the library, the order, Up
+// Next or live radio; next / previous step through the favourites; a song, an album or Up Next picked ends it.
+static int g_inet;                  // a station plays
+static int g_inet_go;               // 1: play g_ist_next (C_INET), -1: back to the music
+static inet_st g_ist, g_ist_next;   // the station playing; the one to play next
+static live *g_lv;                  // its stream
+static char g_ist_state[16] = "off", g_ist_why[120], g_ist_song[200];   // what the phone shows for it
 static uint64_t g_station;          // our station's game object (the feed plays on it), 0: none (over the tuned station)
 static fb_station *g_fbst;          // our station (the SDK's station library: fbstation.h)
 static const char *g_kind = "none (station=tuned)";   // "status": own, or why there is none
@@ -644,7 +654,8 @@ static int g_played, g_errors;
 static void update_label(void) {
     if (!g_fbst || strchr(g_skip, 'l')) return;
     char ctl[112];
-    snprintf(ctl, sizeof ctl, "~INPUT_SCRIPT_LT~ ~INPUT_SCRIPT_RT~ Skip   ~INPUT_SCRIPT_LS~ Shuffle: %s", g_shuffle ? "On" : "Off");
+    if (g_inet) snprintf(ctl, sizeof ctl, "~INPUT_SCRIPT_LT~ ~INPUT_SCRIPT_RT~ Favourites   Internet radio");
+    else snprintf(ctl, sizeof ctl, "~INPUT_SCRIPT_LT~ ~INPUT_SCRIPT_RT~ Skip   ~INPUT_SCRIPT_LS~ Shuffle: %s", g_shuffle ? "On" : "Off");
     int r = fb_station_song(g_fbst, g_song[0] ? g_song : g_title, g_song[0] ? g_artist : "", ctl);
     if (r) L("label: %s", fb_station_err(r));
 }
@@ -702,7 +713,7 @@ static void apply_pause(void) {
 static int g_start_at;   // the next track opens here (s): a resume, live radio
 static int live_join(void) {
     g_live_sync = 0;
-    if (!g_live || !g_nt || g_cur_pick) return C_NONE;   // (your pick plays on; the live radio after your picks end)
+    if (!g_live || !g_nt || g_cur_pick || g_inet) return C_NONE;   // (your pick plays on; the live radio after your picks end)
     long long x = l_clock(); struct lpos p; l_at(x, &p);
     int at = (int)((x - p.start) / 1000);
     long long here = (g_outf - pt_buffered()) / RATE;
@@ -1047,6 +1058,9 @@ static int do_cmd(const char *c) {
 static const char *label_of(int i) { return i >= 0 && i < g_nt ? g_t[i].label : ""; }
 
 static int list_reply(const char *c, char *a, size_t an) {
+    if (c[0] == 'n' && g_inet)      // np, a station: no times; "<station> - <its song>", else "Internet radio - <station>"
+        return snprintf(a, an, "-1 -1 %s %d/%d vol %d sh %d q %d %s", state_str(), g_nt ? g_cur + 1 : 1, g_nt ? g_nt : 1, g_volume, g_shuffle, g_nq, g_title);
+        // (an empty library: 1/1, so a phone app shows the station, not its "No music yet")
     if (c[0] == 'n') {              // np
         int el = (int)((g_outf - g_lastq) / RATE), tot = g_nt ? g_t[g_cur].secs : 0;
         if (el < 0) el = 0;
@@ -1338,6 +1352,32 @@ static int web_poll(void) {   // C_JUMP after a sign-in (the library changed), e
 #ifdef FM_TEST
 static const char *fm_test_cmd(void);   // the offline test's commands (tests/player.c), as if from the phone
 #endif
+// "inet ...": internet radio's commands (PROTOCOL.md). *rc: C_INET when a station is to start or end
+static int inet_cmd(const char *c, char *a, size_t an, int *rc) {
+    int w = 0, i = 0, off = 0, n = 6; inet_st st;
+    if (!strncmp(c, "list ", 5)) { sscanf(c + 5, "%d %d %d", &w, &off, &n); if (n > 12) n = 12; return inet_list(w, off, n, a, an); }
+    if (!strncmp(c, "find ", 5)) return snprintf(a, an, inet_find(c + 5) ? "err" : "ok");
+    if (!strncmp(c, "pick ", 5)) {
+        sscanf(c + 5, "%d %d", &w, &i);
+        int k = inet_pick(w, i, &st);
+        if (k == 1) { g_ist_next = st; g_inet_go = 1; *rc = C_INET; L("inet: play %s", st.name); }
+        return snprintf(a, an, k == 1 ? "play" : k == 0 ? "list" : "err");
+    }
+    if (!strncmp(c, "fav ", 4)) { int k = inet_fav(atoi(c + 4)); return snprintf(a, an, k < 0 ? "err" : k ? "on" : "off"); }
+    if (!strcmp(c, "favnow")) { int k = g_inet ? inet_fav_st(&g_ist) : -1; return snprintf(a, an, k < 0 ? "err" : k ? "on" : "off"); }
+    if (!strcmp(c, "last")) {
+        if (inet_last(&st)) return snprintf(a, an, "err none");
+        g_ist_next = st; g_inet_go = 1; *rc = C_INET; L("inet: play the last station, %s", st.name);
+        return snprintf(a, an, "play");
+    }
+    if (!strcmp(c, "stop")) { if (g_inet) { g_inet_go = -1; *rc = C_INET; L("inet: back to the music"); } return snprintf(a, an, "ok"); }
+    if (!strcmp(c, "state")) {   // "<on> <favourite> <off|connecting|playing|again|failed>\t<station>\t<song>\t<why>\t<the last station>"
+        int have = !inet_last(&st);
+        return snprintf(a, an, "%d %d %s\t%.90s\t%.150s\t%.110s\t%.90s", g_inet, g_inet && inet_is_fav(g_ist.uuid), g_inet ? g_ist_state : "off",
+                        g_inet ? g_ist.name : "", g_inet ? g_ist_song : "", g_inet ? g_ist_why : "", have ? st.name : "");
+    }
+    return snprintf(a, an, "err");
+}
 static ssize_t ctl_recv(char *c, size_t n, struct sockaddr_in *from, socklen_t *fl) {
 #ifdef FM_TEST
     const char *t = fm_test_cmd();
@@ -1372,7 +1412,8 @@ static int poll_cmd(void) {
         c[n] = 0;
         while (n && (c[n - 1] == '\n' || c[n - 1] == '\r')) c[--n] = 0;
         if (strncmp(c, "np", 2) && strncmp(c, "status", 6) && strncmp(c, "spk", 3) && strncmp(c, "gs", 2) && strcmp(c, "jf") && strcmp(c, "src") && strcmp(c, "stations") &&
-            strncmp(c, "lib", 3) && strncmp(c, "upnext", 6) && strncmp(c, "album", 5) && strncmp(c, "artists", 7)) L("ctl: %s", c);
+            strncmp(c, "lib", 3) && strncmp(c, "upnext", 6) && strncmp(c, "album", 5) && strncmp(c, "artists", 7) &&
+            strncmp(c, "inet list", 9) && strncmp(c, "inet state", 10)) L("ctl: %s", c);
         char a[1400];
         int m = -1, then_reload = 0;
         if (!strcmp(c, "jf")) m = snprintf(a, sizeof a, "%s", jf_status());
@@ -1496,6 +1537,7 @@ static int poll_cmd(void) {
             if (strncmp(x, "port", 4) && strncmp(x, "rec", 3)) haptics_stats(a, sizeof a);
             m = (int)strlen(a);
         }
+        else if (!strncmp(c, "inet ", 5)) m = inet_cmd(c + 5, a, sizeof a, &r);   // internet radio (PROTOCOL.md)
         else if (!strncmp(c, "spk", 3))   // the speaker settings (phone app's Settings page)
             m = snprintf(a, sizeof a, "foot %d out %s padcar %d vol %d sync %d svc %d carlead %d pocket %d mode %d radio %d veh %d media %d split %d mf %d mc %d overall %d pad %d psvc %d muffle %d car %d live %d bass %d hveh %d", g_foot,
                          out_name(g_foot_out), g_pad_car, g_foot_vol, g_sync_ms, spk_connected(), g_car_lead, g_pocket, spk_mode(),
@@ -1869,6 +1911,7 @@ static long rdr_get(int16_t *out, long n, int *wait) {
 }
 
 static int play(int i) {
+    if (g_inet_go > 0) return C_INET;   // (a station was picked while a pick was looked for)
     const source *src = g_t[i].src;
     static char key[512];             // (a reload during the track frees g_t's strings)
     int secs = g_t[i].secs;
@@ -1936,13 +1979,84 @@ static int play(int i) {
     return cmd;
 }
 
+// Internet radio: g_ist_next plays until a command ends it. Its stream (inet/live.c) has its own thread and never makes
+// this loop wait: silence while it connects or drops. Next / previous: the next / previous favourite. Returns C_STOP,
+// C_GONE, C_JUMP (a song picked) or C_NONE (back to the music)
+#ifndef INET_HOLD
+#define INET_HOLD 30                // s nobody heard it: the stream is opened again, to join it live (not half a minute late)
+#endif
+static void station_text(void) {     // g_title / g_song / g_artist and the wheel's label from the station and its song
+    char t[200]; live_title(g_lv, t, sizeof t);
+    snprintf(g_ist_song, sizeof g_ist_song, "%s", t);
+    const char *say = !strcmp(g_ist_state, "connecting") ? (g_ist_why[0] ? "Slow to answer" : "Connecting") : !strcmp(g_ist_state, "again") ? "Reconnecting" :
+                      !strcmp(g_ist_state, "failed") ? "Station not answering" : "";
+    if (t[0]) { snprintf(g_title, sizeof g_title, "%.90s - %.200s", g_ist.name, t); snprintf(g_song, sizeof g_song, "%s", t); }
+    else if (say[0]) { snprintf(g_title, sizeof g_title, "%s \xc2\xb7 Internet radio - %.90s", say, g_ist.name); snprintf(g_song, sizeof g_song, "%s", g_ist.name); }
+    else { snprintf(g_title, sizeof g_title, "Internet radio - %.90s", g_ist.name); snprintf(g_song, sizeof g_song, "%s", g_ist.name); }
+    snprintf(g_artist, sizeof g_artist, "%.90s", t[0] ? g_ist.name : say[0] ? say : "Internet radio");
+    update_label();
+    if (!g_paused) write_nowplaying(g_title);
+}
+static void station_open(void) {
+    static const char *const N[] = { "connecting", "playing", "again", "failed" };
+    live_close(g_lv); g_lv = live_open(g_ist.url, L);
+    snprintf(g_ist_state, sizeof g_ist_state, "%s", g_lv ? N[0] : N[3]); g_ist_why[0] = 0;
+    if (!g_lv) snprintf(g_ist_why, sizeof g_ist_why, "out of memory");
+}
+static int play_station(void) {
+    static int16_t buf[PKT * 2];
+    static const char *const N[] = { "connecting", "playing", "again", "failed" };
+    int cmd = C_NONE;
+    g_cur_open = 0;   // (nothing of the music's to resume from meanwhile)
+    while (g_inet_go > 0) {
+        g_ist = g_ist_next; g_inet_go = 0; g_inet = 1;
+        inet_playing(&g_ist);
+        char sub[48]; L("inet: %s (%s) %s", g_ist.name, inet_sub(&g_ist, sub, sizeof sub), g_ist.url);
+        station_open();
+        if (g_cover) cover_track(&src_inet, g_ist.favicon[0] ? g_ist.favicon : "-", "");
+        g_outf = 0; g_lastq = 0;
+        int seq = -1; double tick = 0;
+        station_text();
+        if (g_track_notify && pt_active()) notify("\xe2\x99\xaa %s", g_ist.name);
+        for (;;) {
+            double w0 = now_s();
+            if ((cmd = wait_room())) {
+                if ((cmd == C_NEXT || cmd == C_PREV) && inet_fav_step(g_ist.uuid, cmd == C_NEXT ? 1 : -1, &g_ist_next)) { cmd = C_NONE; continue; }   // no favourites: it plays on
+                if (cmd == C_NEXT || cmd == C_PREV) { g_inet_go = 1; cmd = C_INET; }
+                break;
+            }
+            if (now_s() - w0 > INET_HOLD && g_lv) { L("inet: not heard for %.0f s: joining it live again", now_s() - w0); station_open(); seq = -1; }
+            if (g_lv) live_read(g_lv, buf, PKT); else memset(buf, 0, sizeof buf);
+            pt_push(buf, PKT);
+            g_outf += PKT;
+            double t = now_s();
+            if (g_lv && t - tick >= 0.25) {
+                tick = t; char why[120]; int s = live_state(g_lv, why, sizeof why), q = live_title(g_lv, NULL, 0);
+                if (strcmp(g_ist_state, N[s]) || strcmp(g_ist_why, why) || q != seq) {
+                    if (strcmp(g_ist_state, N[s])) L("inet: %s%s%s", N[s], why[0] ? ": " : "", why);
+                    snprintf(g_ist_state, sizeof g_ist_state, "%s", N[s]); snprintf(g_ist_why, sizeof g_ist_why, "%s", why);
+                    seq = q; station_text();
+                }
+            }
+        }
+        live_close(g_lv); g_lv = NULL;
+        if (cmd == C_INET && g_inet_go > 0) { pt_flush(); spk_flush(); haptics_flush(); continue; }
+    }
+    if (cmd == C_INET) cmd = C_NONE;   // (back to the music)
+    g_inet = 0; g_inet_go = 0; inet_playing(NULL);
+    snprintf(g_ist_state, sizeof g_ist_state, "off"); g_ist_song[0] = g_ist_why[0] = 0;
+    g_title[0] = g_song[0] = g_artist[0] = 0;
+    L("inet: the station ends (%d)", cmd);
+    return cmd;
+}
+
 // nothing to play (no config, server down): commands only, "reload" tries again
 static int idle(void) {
     for (;;) {
         int c = poll_cmd();
         if (!c) c = poll_game();
         if (c == C_STOP || c == C_GONE) return c;
-        if (g_nt) return C_NONE;
+        if (g_nt || g_inet_go > 0) return C_NONE;
         usleep(50000);
     }
 }
@@ -1952,6 +2066,13 @@ static int idle(void) {
 static int player_loop(void) {
     int c = C_NONE;
     for (;;) {
+        if (g_inet_go > 0) {   // internet radio, until it ends
+            c = play_station();
+            if (c == C_STOP || c == C_GONE) break;
+            pt_flush(); spk_flush(); haptics_flush();
+            continue;   // (C_JUMP: the pick below; C_NONE: the music's order where it was)
+        }
+        g_inet_go = 0;   // ("inet stop" with no station on)
         if (!g_nt && (c = idle())) break;
         if (g_override >= 0 && g_ov_pick && g_pre_t != g_override) {
             c = pick_open(0);
@@ -1967,6 +2088,7 @@ static int player_loop(void) {
         g_cur = i;
         c = play(i);
         if (c == C_STOP || c == C_GONE) break;
+        if (c == C_INET) { pt_flush(); spk_flush(); haptics_flush(); continue; }
         if (c == C_NEXT || c == C_PREV || c == C_JUMP) { pt_flush(); spk_flush(); haptics_flush(); }
         if (c == C_JUMP) continue;
         static int fails; fails = g_open_failed ? fails + 1 : 0;   // (live: one broken track is skipped like R2; while a
@@ -2128,9 +2250,11 @@ int main(void) {
                            k >= g_nt ? ", not in the library now" : "");
         }
     }
+    if (inet_start(L, DATA_DIR "/internet.txt")) L("inet: the directory's thread could not start");
     live_load();   // live radio's clock shift and the song it last played
     if (g_live) { L("live radio on (clock %+lld s, last track %.40s)", g_live_ms / 1000, g_anc_key[0] ? g_anc_key : "none"); live_fill("start"); }
     int c = player_loop();
+    live_close(g_lv); g_lv = NULL; inet_stop();
     save_resume(1);   // the next copy goes on from here (playing, if this one was and it's the same game)
     pt_flush();
     spk_stop();

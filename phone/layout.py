@@ -44,12 +44,15 @@ def bit(b, on=True): return [v for v in V8 if bool(v & b) == on]
 PLAYING, PAUSED, SHUF_ON, SHUF_OFF, TRI_ON, WIDGET_ON = bit(1), bit(1, False), bit(2), bit(2, False), bit(4), bit(8)
 
 NOW, LIBRARY, UPNEXT, RADIO, SETTINGS, SOURCES, ARTISTS, ALBUMS, SONGS, ARTIST, ALBUM, ARTALBUM = 0, 1, 2, 3, 4, 5, 6, 8, 9, 10, 11, 12
+INET, CHOOSE, STATIONS = 13, 14, 15   # internet radio (app.c P_INET...): its hub, genres / countries, stations
 assert ui.ABOUT == 7
 TITLES = {NOW: 'FruityMusic', LIBRARY: 'Library', UPNEXT: 'Up Next', RADIO: 'Radio', SETTINGS: 'Settings', SOURCES: 'Sources',
-          ARTISTS: 'Artists', ALBUMS: 'Albums', SONGS: 'Songs'}
-UNDER_LIBRARY = [ARTISTS, ALBUMS, SONGS, ARTIST, ALBUM, ARTALBUM, SOURCES]
-PARENTS = {ARTISTS: LIBRARY, ALBUMS: LIBRARY, SONGS: LIBRARY, ARTIST: ARTISTS, ALBUM: ALBUMS, ARTALBUM: ARTIST, SETTINGS: UP, SOURCES: UP}
-BACK_TEXT = {ARTISTS: 'Library', ALBUMS: 'Library', SONGS: 'Library', ARTIST: 'Artists', ALBUM: 'Albums', ARTALBUM: 'Artist'}
+          ARTISTS: 'Artists', ALBUMS: 'Albums', SONGS: 'Songs', INET: 'Internet radio', CHOOSE: 'Internet radio', STATIONS: 'Stations'}
+UNDER_LIBRARY = [ARTISTS, ALBUMS, SONGS, ARTIST, ALBUM, ARTALBUM, SOURCES, INET, CHOOSE, STATIONS]
+PARENTS = {ARTISTS: LIBRARY, ALBUMS: LIBRARY, SONGS: LIBRARY, ARTIST: ARTISTS, ALBUM: ALBUMS, ARTALBUM: ARTIST, SETTINGS: UP, SOURCES: UP,
+           INET: LIBRARY, CHOOSE: INET, STATIONS: INET}
+BACK_TEXT = {ARTISTS: 'Library', ALBUMS: 'Library', SONGS: 'Library', ARTIST: 'Artists', ALBUM: 'Albums', ARTALBUM: 'Artist',
+             INET: 'Library', CHOOSE: 'Radio', STATIONS: 'Radio'}
 TABS = [(NOW, 'Now Playing', 'now'), (LIBRARY, 'Library', 'library'), (UPNEXT, 'Up Next', 'upnext')]   # (the Radio page: Now Playing's station pill instead)
 TAB_H = pt(49)
 ROWS = 6                      # list rows (app.c ROWS)
@@ -333,10 +336,36 @@ def library():
     def cat(page, name, last=False):
         return cell('CELL_%s' % name, name, chevron=True, sep=not last, behaviors=[focusable(), selectable(goto(page))])
     browse_g = group('Browse', [cat(ARTISTS, 'Artists'), cat(ALBUMS, 'Albums'), cat(SONGS, 'Songs', True)])
+    inet_g = group('Inet', [cell('CELL_Inet', 'Internet radio', chevron=True, sep=False, behaviors=[focusable(), selectable(goto(INET))], sub_binding=bind_text(TEXT(4)))])
     src = group('Src', [cell('CELL_Sources', 'Music sources', chevron=True, behaviors=[focusable(), selectable(goto(SOURCES))], sub_binding=bind_text(TEXT(2))),
                         cell('CELL_Refresh', 'Refresh library', sep=False, behaviors=[focusable(), selectable(event('FF_REFRESH'))])])
-    return stack('STACK_Library', [header('Browse'), browse_g, header('Where the music comes from'), src,
+    return stack('STACK_Library', [header('Browse'), browse_g, inet_g, header('Where the music comes from'), src,
                                    footnote('Refresh loads every source again: new albums on a server, new files on the console or a USB drive.')], LP(), padding=0)
+
+# ---- Internet radio: stations from the Radio Browser directory, played on our station (PROTOCOL.md "inet") ----
+@app.page(INET)
+def inet_hub():
+    def ev_cell(name, text_, ev, chevron=True, sep=True, **kw):
+        return cell('CELL_' + name, text_, chevron=chevron, sep=sep, behaviors=[focusable(), selectable(event(ev))], **kw)
+    now_g = group('InetNow', [ev_cell('InetNow', 'Now', 'FF_INETNOW', sub_binding=bind_text(TEXT(4))),
+                              cell('CELL_InetFav', 'Favourite', behaviors=[focusable(), selectable(event('FF_INETFAV'))],
+                                   extra=[label('TXT_FavValue', ' ', 'WIDGET_SUBHEADER_TEXT', LP(ha='HALIGN_RIGHT', va='VALIGN_CENTER', m=(0, 0, X, 0)),
+                                                color=GRAY, size=pt(17), binding=bind_text(TEXT(5)))]),
+                              ev_cell('IStop', 'Back to my music', 'FF_ISTOP', chevron=False, sep=False)])
+    find_g = group('InetFind', [ev_cell('IFav', 'Favourites', 'FF_IFAV'), ev_cell('IPop', 'Popular', 'FF_IPOP'),
+                                ev_cell('IGenre', 'Genres', 'FF_IGENRE'), ev_cell('ICountry', 'Countries', 'FF_ICOUNTRY'),
+                                ev_cell('ISearch', 'Search', 'FF_ISEARCH', sep=False)])
+    return stack('STACK_Inet', [header('Playing'), now_g, header('Find a station'), find_g,
+                                footnote('Stations come from radio-browser.info. Previous and Next step through your favourites.')], LP(), padding=0)
+
+@app.page(CHOOSE)
+def inet_choose():
+    return stack('STACK_Choose', list_rows(False), LP(m=(0, 8, 0, 0)), padding=0)
+
+@app.page(STATIONS)
+def inet_stations():
+    """Cross plays a station, + adds it to the favourites (or takes it out)."""
+    return stack('STACK_Stations', list_rows(True), LP(m=(0, 8, 0, 0)), padding=0)
 
 # ---- Settings: where it plays, the app's switches, about ----
 def switch_cell(name, text_, ev, on, sep=True, static=None):

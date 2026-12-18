@@ -14,6 +14,7 @@
 - Radio on foot without the Headphones item (with a toggle to turn the headphone muffle on or off)
 - Controller delay for Bluetooth compensation etc.
 - Separate volume control & output settings for on foot and in vehicles
+- **Internet radio:** thousands of real stations from the Radio Browser directory, played on FruityMusic's own spot (Library > Internet radio), with favourites
 - FruityMusic has its own spot on the radio wheel with your album art, song title and artist. The Vault stays separate
 
 <a name="home-screen-widget"></a>
@@ -39,7 +40,7 @@ If you’re updating from 0.2.x, update both FruityMusic and FruityMusic radio i
 
 ## Build
 
-Needs the [PS5 payload SDK](https://github.com/ps5-payload-dev/sdk) and Python 3 (numpy, Pillow).
+Needs the [PS5 payload SDK](https://github.com/ps5-payload-dev/sdk) and Python 3 (numpy, Pillow), plus nasm for FFmpeg: the first build fetches FFmpeg and builds its sound decoders for the internet radio (`tools/ffmpeg-libs.sh`).
 
 ```sh
 git clone --recursive https://github.com/hadobedo/FruityMusic
@@ -55,3 +56,8 @@ make release      # release/install-fruitymusic.elf: the radio and the phone app
 
 Not affiliated with Jellyfin, Plex or Rockstar Games. GPL-3.0. `src/third_party/` is public domain / MIT
 (stb_image, stb_vorbis, dr_mp3, dr_flac, dr_wav).
+
+Internet radio: stations from [Radio Browser](https://www.radio-browser.info/) (not affiliated). It links
+[FFmpeg](https://ffmpeg.org/) 7.1.1 (LGPL-2.1-or-later; built by `tools/ffmpeg-libs.sh`, sound decoders only) and
+[BearSSL](https://bearssl.org/) (MIT, `vendor/bearssl/`). The HTTPS client in `src/inet/net/` comes from FruitChat
+(rigid94, GPL-3.0).

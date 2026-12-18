@@ -27,6 +27,9 @@ SRCS    := src/main.c \
            src/radio/passthru.c src/radio/game.c src/radio/cover.c src/radio/kwrap.c src/radio/rumble.c \
            src/radio/haptics.c src/radio/hwave.c \
            src/spk/spk.c src/spk/inject.c src/spk/blob.S
+# internet radio (src/inet/): its own TLS (BearSSL) and decoders (FFmpeg: sh tools/ffmpeg-libs.sh ps5, once)
+include tests/inet/inet.mk
+SRCS    += src/inet/inet.c $(INET_SRCS)
 # our station on the radio wheel: the SDK's station library (shared with other FruitBasket apps' stations)
 include $(FRUITBASKET)/sdk/station.mk
 SRCS    += $(FB_STATION_SRC)
@@ -35,7 +38,8 @@ SPK_ELF := build/spk_service.elf
 HDRS    := $(wildcard src/*.h src/*/*.h) $(FRUITBASKET)/sdk/runtime/fbcode.h $(FRUITBASKET)/sdk/runtime/proto.h $(FRUITBASKET)/sdk/runtime/fbstation.h
 # every kernel_* call goes through kwrap.c's mutex (the SDK's kernel r/w primitive is not thread-safe)
 WRAP    := -Wl,--wrap=kernel_copyin,--wrap=kernel_copyout,--wrap=kernel_proc_copyin,--wrap=kernel_proc_copyout,--wrap=kernel_getlong,--wrap=kernel_get_proc,--wrap=kernel_get_vmem_protection,--wrap=kernel_set_vmem_protection
-LIBS    := -lSceNet -lSceSsl -lSceHttp -lkernel_sys -lpthread -lkernel
+LIBS    := build/libbearssl.a -L$(FF_PS5)/lib $(FF_LIBS) -lSceNet -lSceSsl -lSceHttp -lSceRandom -lkernel_sys -lpthread -lkernel
+
 
 .PHONY: all check release clean
 
@@ -44,7 +48,9 @@ all: $(OUT)
 HOST_CC ?= cc
 # (set before check: its prerequisites are read as the Makefile is)
 NASM := $(shell command -v nasm 2>/dev/null)
-check: build/handover_test build/radio_audio_test build/copy_sync_test build/speaker_test build/rumble_test build/haptics_test build/player_test build/parked_test build/passthru_stall_test $(if $(NASM),build/hapcave.bin)
+check: build/inet_test build/station_test build/handover_test build/radio_audio_test build/copy_sync_test build/speaker_test build/rumble_test build/haptics_test build/player_test build/parked_test build/passthru_stall_test $(if $(NASM),build/hapcave.bin)
+	./build/inet_test
+	./build/station_test
 	./build/player_test
 	./build/parked_test
 	./build/haptics_test $(if $(NASM),build/hapcave.bin)
@@ -60,11 +66,19 @@ build/rumble_test: tests/rumble.c src/radio/rumble.c src/radio/rumble.h src/radi
 	$(HOST_CC) -std=gnu11 -O2 -Wall -Wextra -Werror -o $@ tests/rumble.c src/radio/rumble.c -lm -pthread
 
 # the player (src/main.c) against a fake music server: picked songs that won't open (tests/player.c)
-build/player_test: tests/player.c tests/player_stubs.c src/main.c $(wildcard src/*.h src/*/*.h) Makefile
+build/player_test: tests/player.c tests/player_stubs.c tests/inet/fake_inet.c src/main.c $(wildcard src/*.h src/*/*.h) Makefile
 	mkdir -p build
 	$(HOST_CC) -std=gnu11 -O1 -Wall -Wextra -Wno-unused-parameter -Wno-misleading-indentation -Wno-format-truncation -Werror \
 		-DFM_TEST -DAPP_NAME='"$(APP_NAME)"' -DDATA_DIR='"build/player_data"' -Isrc -I$(FRUITBASKET)/sdk/runtime \
-		-o $@ tests/player.c tests/player_stubs.c -lm -pthread
+		-o $@ tests/player.c tests/player_stubs.c tests/inet/fake_inet.c -lm -pthread
+
+# internet radio in the player: stations, favourites, a dead one, picks back to the music (tests/inet/station.c)
+build/station_test: tests/inet/station.c tests/player_stubs.c tests/inet/fake_inet.c src/main.c $(wildcard src/*.h src/*/*.h) Makefile
+	mkdir -p build
+	$(HOST_CC) -std=gnu11 -O1 -g -Wall -Wextra -Wno-unused-parameter -Wno-misleading-indentation -Wno-format-truncation -Werror \
+		-fsanitize=address,undefined -fno-omit-frame-pointer \
+		-DFM_TEST -DAPP_NAME='"$(APP_NAME)"' -DDATA_DIR='"build/station_data"' -Isrc -I$(FRUITBASKET)/sdk/runtime \
+		-o $@ tests/inet/station.c tests/player_stubs.c tests/inet/fake_inet.c -lm -pthread
 
 # on foot Off, out of a car playing FruityMusic: the parked car keeps playing it (src/parked.h)
 build/parked_test: tests/parked.c src/parked.h
@@ -93,8 +107,8 @@ build/copy_sync_test: tests/copy_sync.c src/radio/play_clock.h src/spk/copy_cloc
 	mkdir -p build
 	$(HOST_CC) -std=c11 -O2 -Wall -Wextra -Werror -o $@ $< -lm
 
-$(OUT): $(SRCS) $(HDRS) $(SPK_ELF) Makefile
-	$(CC) $(CFLAGS) -I$(FRUITBASKET)/sdk/runtime -DSPK_ELF='"$(SPK_ELF)"' -o $@ $(SRCS) $(WRAP) $(LIBS)
+$(OUT): $(SRCS) $(HDRS) $(SPK_ELF) build/libbearssl.a $(FF_PS5)/lib/libavcodec.a Makefile
+	$(CC) $(CFLAGS) -I$(FRUITBASKET)/sdk/runtime $(INET_INC) -I$(FF_PS5)/include -DSPK_ELF='"$(SPK_ELF)"' -o $@ $(SRCS) $(WRAP) $(LIBS)
 
 $(SPK_ELF): src/spk/service.c src/spk/proto.h src/spk/mix.h Makefile
 	mkdir -p build

@@ -25,13 +25,20 @@ jobs:
           submodules: recursive
           token: ${{ secrets.FRUITBASKET_TOKEN || github.token }}
       - name: Tools
-        run: sudo apt-get update -q && sudo apt-get install -yq clang lld llvm python3-numpy python3-pil
+        run: sudo apt-get update -q && sudo apt-get install -yq clang lld llvm nasm ffmpeg python3-numpy python3-pil
       - name: PS5 payload SDK
         run: |
           curl -sSfL -o "$RUNNER_TEMP/sdk.zip" "https://github.com/ps5-payload-dev/sdk/releases/download/$PS5_SDK_VERSION/ps5-payload-sdk.zip"
           unzip -q "$RUNNER_TEMP/sdk.zip" -d "$RUNNER_TEMP/sdk"
           cc=$(find "$RUNNER_TEMP/sdk" -path '*/bin/prospero-clang' | head -1)
           echo "PS5_PAYLOAD_SDK=$(dirname "$(dirname "$cc")")" >> "$GITHUB_ENV"
+      - name: FFmpeg cache (internet radio's sound decoders, built by tools/ffmpeg-libs.sh)
+        uses: actions/cache@v4
+        with:
+          path: |
+            build/ffmpeg/ps5
+            build/ffmpeg/pc
+          key: ffmpeg-${{ hashFiles('tools/ffmpeg-libs.sh') }}-${{ env.PS5_SDK_VERSION }}
       - name: Installers
         run: make release
       - name: Phone and radio tests

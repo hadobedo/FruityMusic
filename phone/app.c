@@ -22,9 +22,10 @@
 #define SRC_ROWS 3      // Sources: list_rows(False, 3)
 #define ALBUM_ROWS 5    // layout.py ALBUM_ROWS (an album page: its head over the rows)
 enum { P_NOW, P_LIBRARY, P_UPNEXT, P_RADIO, P_SETTINGS, P_SOURCES, P_ARTISTS, P_ABOUT, P_ALBUMS, P_SONGS, P_ARTIST, P_ALBUM,
-       P_ARTALBUM, NPAGE };   // layout.py pages (all there: page n = index n, as PHONE_EV_PAGE and phone_page count)
+       P_ARTALBUM, P_INET, P_CHOOSE, P_STATIONS, NPAGE };   // layout.py pages (all there: page n = index n, as PHONE_EV_PAGE and phone_page count)
 #define BROWSING(p) ((p) == P_ARTISTS || (p) == P_ALBUMS || (p) == P_SONGS || (p) == P_ARTIST || (p) == P_ALBUM || (p) == P_ARTALBUM)
 #define ALBUMPAGE(p) ((p) == P_ALBUM || (p) == P_ARTALBUM)
+#define INETLIST(p) ((p) == P_CHOOSE || (p) == P_STATIONS)
 // a row is three lines (layout.py ROW_H): the title (text 2, white), the artist (text 3, grey, a label over the same
 // rows), a blank line; text 5 on the right: a track's length / > for a page. A page stays under the 511 bytes of a
 // text: 7 x (48 + 15 of line breaks) + the range line, 7 x (40 + 15)
@@ -122,6 +123,25 @@ static void now_station(void) {   // Now Playing's Station row: the wheel statio
     }
     phone_text(6, g_stn_name);
 }
+// internet radio's state: "inet state" -> "<on> <favourite> <state>\t<station>\t<song>\t<why>\t<the last station>"
+static int g_inet_on, g_inet_fav;
+static void inet_texts(void) {
+    char r[700], v[300], cl[200]; int on = 0, fav = 0, pos = 0; char state[16] = "";
+    char *f[5] = { 0 };
+    if (radio_cmd("inet state", r, sizeof r) || sscanf(r, "%d %d %15[^\t]%n", &on, &fav, state, &pos) < 3) {
+        g_inet_on = 0; phone_text(4, "Not in this version of the radio"); phone_text(5, " "); return; }
+    f[0] = r + pos; for (int k = 0; k < 4 && f[k]; k++) { char *t = strchr(f[k], '\t'); if (t) { *t = 0; f[k + 1] = t + 1; } }
+    const char *st = f[1] ? f[1] : "", *song = f[2] ? f[2] : "", *why = f[3] ? f[3] : "", *last = f[4] ? f[4] : "";
+    g_inet_on = on; g_inet_fav = fav;
+    if (on) {
+        const char *say = !strcmp(state, "connecting") ? (why[0] ? "Slow to answer" : "Connecting") : !strcmp(state, "again") ? "Reconnecting" :
+                          !strcmp(state, "failed") ? "Not answering" : song[0] ? song : "Playing";
+        snprintf(v, sizeof v, "%s \xc2\xb7 %s", st, !strcmp(state, "failed") && why[0] ? why : say);
+    } else if (last[0]) snprintf(v, sizeof v, "Off \xc2\xb7 Cross plays %s again", last);
+    else snprintf(v, sizeof v, "Off \xc2\xb7 find a station below");
+    clean(cl, v, sizeof cl); phone_text(4, cl);
+    phone_text(5, !on ? " " : fav ? "Saved" : "Add");
+}
 static void page_texts(void) {   // the slots shared between pages (layout.py: which page shows which)
     char v[300];
     if (g_page == P_NOW) {
@@ -134,7 +154,8 @@ static void page_texts(void) {   // the slots shared between pages (layout.py: w
         }
         now_station();
     }
-    else if (g_page == P_LIBRARY) { src_summary(v, sizeof v); phone_text(2, v); }
+    else if (g_page == P_LIBRARY) { src_summary(v, sizeof v); phone_text(2, v); inet_texts(); }
+    else if (g_page == P_INET) inet_texts();
     else if (g_page == P_ARTIST) phone_text(4, g_art_name);
     else if (ALBUMPAGE(g_page)) { phone_text(4, g_alb_name); phone_text(6, g_alb_name); phone_text(7, g_alb_by); }
     else if (g_page == P_SETTINGS) {
@@ -207,7 +228,7 @@ static void now_playing(double t) {
     // "idle" only: with ours paused the screen flipped to our paused track and back every poll, the play and pause
     // glyphs fading into each other)
     if (g_station[0] && t - g_gs_t < 4 && strcmp(state, "playing")) return;
-    if (!nt) { snprintf(title, sizeof title, "No music yet"); snprintf(artist, sizeof artist, "Library \xe2\x80\xba Music sources"); }   // a fresh install / server not reached
+    if (!nt && !g_inet_on) { snprintf(title, sizeof title, "No music yet"); snprintf(artist, sizeof artist, "Library \xe2\x80\xba Music sources"); }   // a fresh install / server not reached
     int playing = !strcmp(state, "playing");   // "idle": nobody hears it (another station, radio off, the pause menu): held
     g_station[0] = 0; g_idle = !strcmp(state, "idle"); phone_int(5, 1); phone_int(6, g_hop_on | g_split << 1 | g_muffle << 2 | (g_hveh > 0) << 3);
     track_time(el, tot, playing, t);
@@ -296,7 +317,51 @@ static void sources_refresh(void) {   // Sources: a row per source, "On · <stat
     for (; i < SRC_ROWS && o < sizeof ti - 8; i++) o += (size_t)snprintf(ti + o, sizeof ti - o, "%s ~n~ ~n~ ", i ? "~n~" : "");
     phone_text(2, ti); phone_text(3, q ? ar : " "); phone_text(5, " ");
 }
+static double g_inet_wait;   // a lookup under way: its list is asked for again soon
+static void inet_refresh(void) {   // Choose / Stations: "inet list <0|1> <off> <n>" -> "<state> <total>\t<heading>" + "<l1>\t<l2>\t<flags>" rows
+    static char r[1500]; char cmd[48], ti[512], ar[512], rt[96], hd[100] = ""; size_t o = 0, q = 0, w = 0;
+    int which = g_page == P_STATIONS, off = g_off[g_page], i = 0, pos = 0; char state[12] = "";
+    snprintf(cmd, sizeof cmd, "inet list %d %d %d", which, off, ROWS);
+    memset(g_kind, 0, sizeof g_kind); g_inet_wait = 0;
+    if (radio_cmd(cmd, r, sizeof r) || sscanf(r, "%11s %d%n", state, &g_total, &pos) < 2) {
+        phone_text(2, "The radio is not running"); phone_text(3, " "); phone_text(5, " "); g_total = 0; return; }
+    char *p = strchr(r, '\n'); if (p) *p = 0;
+    if (r[pos] == '\t') clean(hd, r + pos + 1, sizeof hd);
+    if (!strcmp(state, "loading")) { g_inet_wait = phone_now(); g_total = 0;
+        phone_text(2, "Looking up stations\xe2\x80\xa6"); phone_text(3, " "); phone_text(5, " "); return; }
+    for (; p && i < ROWS; i++) {
+        char *e = p + 1, *nl = strchr(e, '\n'); if (nl) *nl = 0;
+        char *t1 = strchr(e, '\t'), *t2 = t1 ? strchr(t1 + 1, '\t') : NULL, l1[160], l2[160], ta[TITLE_BYTES + 4], aa[ARTIST_BYTES + 4];
+        if (t1) *t1 = 0; if (t2) *t2 = 0;
+        const char *fl = t2 ? t2 + 1 : "";
+        char tt[200]; snprintf(tt, sizeof tt, "%s%s", strchr(fl, '=') ? "\xe2\x99\xaa " : "", e);
+        clean(l1, tt, sizeof l1);
+        snprintf(tt, sizeof tt, "%s%s", t1 ? t1 + 1 : "", strchr(fl, '*') ? " \xc2\xb7 Saved" : "");
+        clean(l2, tt, sizeof l2);
+        cut(ta, l1, TITLE_CHARS, TITLE_BYTES); cut(aa, l2[0] ? l2 : " ", ARTIST_CHARS, ARTIST_BYTES);
+        g_kind[i] = which ? 'i' : 'c'; g_idx[i] = off + i;
+        o += (size_t)snprintf(ti + o, sizeof ti - o, "%s%s~n~ ~n~ ", i ? "~n~" : "", ta);
+        q += (size_t)snprintf(ar + q, sizeof ar - q, "%s ~n~%s~n~ ", i ? "~n~" : "", aa);
+        if (w < sizeof rt - 20) w += (size_t)snprintf(rt + w, sizeof rt - w, "%s%s~n~ ~n~ ", i ? "~n~" : "", which ? " " : "\xe2\x80\xba");
+        p = nl;
+    }
+    if (!i) {   // nothing: the heading says why ("No stations found", "No favourites yet: ...", the directory not answering)
+        char m[TITLE_BYTES * 3]; cut(m, hd[0] ? hd : "Nothing here", 60, sizeof m - 4);
+        o += (size_t)snprintf(ti + o, sizeof ti - o, "%s~n~ ~n~ ", m); q += (size_t)snprintf(ar + q, sizeof ar - q, " ~n~ ~n~ "); i++;
+    }
+    for (; i < ROWS && o < sizeof ti - 8; i++) o += (size_t)snprintf(ti + o, sizeof ti - o, "%s ~n~ ~n~ ", i ? "~n~" : "");
+    int a = off + 1, b = off + ROWS; if (b > g_total) b = g_total;
+    char h2[40]; cut(h2, hd, 18, 36);
+    if (g_total && o < sizeof ti - 60) snprintf(ti + o, sizeof ti - o, "~n~%s \xc2\xb7 %d\xe2\x80\x93%d of %d", h2, a, b, g_total);
+    phone_text(2, ti); phone_text(3, q ? ar : " "); phone_text(5, w ? rt : " ");
+}
+static void inet_go(const char *find, int page) {   // a lookup, then its list's page
+    char c[128], r[16]; snprintf(c, sizeof c, "inet find %s", find); radio_cmd(c, r, sizeof r);
+    phone_log("%s: %s", c, r[0] ? r : "no reply");
+    g_off[page] = 0; if (g_page == page) inet_refresh(); else phone_page(page);
+}
 static void list_refresh(void) {   // text 2: titles (white), text 3: artists (grey); two labels over each other, a
+    if (INETLIST(g_page)) { inet_refresh(); return; }
     if (g_page == P_RADIO) { stations_refresh(); phone_text(5, " "); return; }   // blank line in each where the other has text (row i = lines 2i, 2i + 1)
     if (g_page == P_SOURCES) { sources_refresh(); return; }
     if (g_page != P_UPNEXT && !BROWSING(g_page)) return;
@@ -357,7 +422,7 @@ static void lib_open(int i) {   // an artist / album row: its page (the radio's 
     phone_log("open %s %d (%s)", g_kind[i] == 'r' ? "artist" : "album", g_idx[i], g_name[i]);
 }
 static void page_move(int by) {
-    if (!BROWSING(g_page) && g_page != P_UPNEXT && g_page != P_RADIO) return;
+    if (!BROWSING(g_page) && g_page != P_UPNEXT && g_page != P_RADIO && !INETLIST(g_page)) return;
     int per = ALBUMPAGE(g_page) ? ALBUM_ROWS : ROWS;
     if (by == ROWS || by == -ROWS) by = by > 0 ? per : -per;
     int off = g_off[g_page] + by;
@@ -411,7 +476,8 @@ void app_tick(double t) {
     if (g_held >= 0 && t - g_held_t >= HOLD_S) held_release();
     // 0.5 s; 0.2 s for 3 s after a station press (the pill's name, the art and the song follow the tune at once)
     if (t - g_tnp > (t < g_fast_until ? 0.2 : 0.5)) { g_tnp = t; now_playing(t); speaker_poll(); page_texts(); }
-    if (t - g_tlist > 3.0) { g_tlist = t; list_refresh(); }   // the queue moves on as tracks end
+    if (t - g_tlist > 3.0 || (g_inet_wait && t - g_tlist > 0.4)) { g_tlist = t; list_refresh(); }   // the queue moves on as tracks end
+                                                                    // (a station lookup: its list as soon as it's in)
     else if (g_el >= 0 && g_tot > 0) {      // progress (the meter's Value/Maximum and the m:ss labels bind these)
         double el = g_playing ? t - g_anchor : g_el; if (el < 0) el = 0; if (el > g_tot) el = g_tot;
         phone_int(0, (int32_t)(el * 1000)); phone_int(1, g_tot * 1000);
@@ -506,6 +572,28 @@ void app_event(int ev) {
         g_vol = left ? (g_vol - 1) / step * step : g_vol / step * step + step;
         if (g_vol < 0) g_vol = 0; if (g_vol > 100) g_vol = 100;
         snprintf(c, sizeof c, "footvol %d", g_vol); radio_cmd(c, NULL, 0); page_texts(); return; }
+    // internet radio (layout.py INET, CHOOSE, STATIONS)
+    case EV_FF_INETNOW:   // on: Now Playing; off: the last station again
+        if (g_inet_on) { phone_page(P_NOW); return; }
+        radio_cmd("inet last", st, sizeof st); phone_log("inet last: %s", st[0] ? st : "no reply"); inet_texts(); break;
+    case EV_FF_INETFAV: if (!g_inet_on) return; radio_cmd("inet favnow", st, sizeof st); phone_log("favourite: %s", st); inet_texts(); return;
+    case EV_FF_IFAV: inet_go("fav", P_STATIONS); return;
+    case EV_FF_IPOP: inet_go("pop", P_STATIONS); return;
+    case EV_FF_IGENRE: inet_go("genres", P_CHOOSE); return;
+    case EV_FF_ICOUNTRY: inet_go("countries", P_CHOOSE); return;
+    case EV_FF_ISEARCH: {   // the PS5 keyboard; PHONE_EV_TEXT when it closes
+        int r = phone_text_input("Search stations", "", 60); phone_log("search: keyboard %d", r);
+        if (r) { phone_text(4, r == PHONE_TEXT_BUSY ? "A keyboard is already open" : "The keyboard didn't open"); }
+        return; }
+    case PHONE_EV_TEXT: {
+        char typed[200], f[140]; int r = phone_text_input_result(typed, sizeof typed);
+        if (r != PHONE_TEXT_OK || !typed[0]) { phone_log("search: %d", r); return; }
+        size_t k = 0; for (const char *s = typed; *s && k < 100; s++) if ((unsigned char)*s >= ' ' && *s != '~') f[k++] = *s;
+        while (k && ((unsigned char)f[k - 1] & 0xc0) == 0x80) k--;   // (no half letter at the cut)
+        if (k && ((unsigned char)f[k - 1] & 0x80)) k--;
+        f[k] = 0; if (!k) return;
+        char find[160]; snprintf(find, sizeof find, "name %s", f); inet_go(find, P_STATIONS); return; }
+    case EV_FF_ISTOP: radio_cmd("inet stop", st, sizeof st); phone_log("inet stop: %s", st); inet_texts(); break;
     case EV_FF_PAGE: { int r = phone_repeat(); page_move((left ? -1 : 1) * (r < 3 ? ROWS : 100)); return; }   // held: 100 at a time
     case EV_FF_REFRESH:   // Sources' Sign in & manage (the radio's sources page in the PS5 browser, loopback only);
         if (g_page == P_SOURCES) { phone_log("sources page: rc %d", phone_open_url("http://127.0.0.1:9114/")); return; }   // the Library's Refresh
@@ -522,6 +610,16 @@ void app_event(int ev) {
                     g_tune_until = phone_now() + 4; g_tune_idx = g_idx[i];
                 } else g_tune_msg[0] = 0;
                 break;
+            }
+            if (ev == row_ev[i] && g_kind[i] == 'c') {   // a genre / country: its stations
+                snprintf(c, sizeof c, "inet pick 0 %d", g_idx[i]); radio_cmd(c, st, sizeof st); phone_log("%s: %s", c, st);
+                g_off[P_STATIONS] = 0; phone_page(P_STATIONS); return;
+            }
+            if (ev == row_ev[i] && g_kind[i] == 'i') {   // a station: it plays
+                snprintf(c, sizeof c, "inet pick 1 %d", g_idx[i]); radio_cmd(c, st, sizeof st); phone_log("%s: %s", c, st); break;
+            }
+            if (ev == add_ev[i] && g_kind[i] == 'i') {   // + : in or out of the favourites
+                snprintf(c, sizeof c, "inet fav %d", g_idx[i]); radio_cmd(c, st, sizeof st); phone_log("%s: %s", c, st); inet_refresh(); return;
             }
             if (ev == row_ev[i] && g_kind[i] == 'S') {   // Sources: on / off, then the library again
                 snprintf(c, sizeof c, "%s %s", g_src_on[i] ? "srcoff" : "srcon", g_src_id[i]); radio_cmd(c, st, sizeof st);

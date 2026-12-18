@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- **Internet radio.** Library > Internet radio plays real stations from the [Radio Browser](https://www.radio-browser.info/) directory on FruityMusic's own spot on the wheel: Popular, Genres, Countries and Search (the PS5 keyboard), with favourites. Previous and Next step through your favourites; picking a song, an album or Up Next goes back to your music. The station's song and logo show on the wheel and in Now Playing
+- A station that drops reconnects by itself and plays silence meanwhile, never one of your songs
+- Plays MP3, AAC / HE-AAC, Ogg Vorbis and Opus, FLAC and HLS streams over HTTP or HTTPS (certificates checked)
+
 ## 0.4.1
 
 - **Fixed the game crashing when you load a save with FruityMusic's station on the radio wheel.** Update both FruityMusic and FruityMusic radio, then restart the game ([FruitBasket#14](https://github.com/hadobedo/FruitBasket/pull/14), thanks rigid94)

@@ -22,6 +22,8 @@ const char *phone_dir(void) { return "/nonexistent-fm-test"; }
 void phone_log(const char *f, ...) { va_list a; va_start(a, f); if (getenv("V")) { vprintf(f, a); puts(""); } va_end(a); }
 double phone_now(void) { return NOW; }
 int phone_open_url(const char *u) { (void)u; return 0; }
+int phone_text_input(const char *t, const char *i, unsigned m) { (void)t; (void)i; (void)m; return -3; }   // (PHONE_TEXT_FAILED)
+int phone_text_input_result(char *o, unsigned n) { if (n) o[0] = 0; return 1; }   // (PHONE_TEXT_CANCELLED)
 void phone_page(int n) { (void)n; }
 int phone_picture(int i, const void *b, uint32_t n) { (void)i; (void)b; (void)n; return 0; }
 int phone_repeat(void) { return 0; }
