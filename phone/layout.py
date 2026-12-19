@@ -110,7 +110,8 @@ def nav_btn(name, text_, beh, left=True, chevron=False):
     k.append(label('TXT_' + name, text_, 'WIDGET_SUBHEADER_TEXT', LP(ha='HALIGN_LEFT' if chevron else 'HALIGN_CENTER', va='VALIGN_CENTER', m=(pt(21) if chevron else 0, 0, 0, 0)), color=ACCENT, size=size))
     w = int(text_w(text_, size)) + (pt(27) if chevron else pt(16))
     btn = panel('BTN_%s_%d' % (name, n), k, LP(w, 80), beh)
-    return stack('STACK_Bar', [btn], LP(ha='HALIGN_LEFT' if left else 'HALIGN_RIGHT', va='VALIGN_CENTER', m=(pt(6), 0, 0, 0) if left else (0, 0, pt(6), 0)), horizontal=True, padding=0, behaviors=[row_nav()])
+    # each button's own stack name: with About and Settings both in 'STACK_Bar', Cross on Settings also fired About's link
+    return stack('STACK_Bar_' + name, [btn], LP(ha='HALIGN_LEFT' if left else 'HALIGN_RIGHT', va='VALIGN_CENTER', m=(pt(6), 0, 0, 0) if left else (0, 0, pt(6), 0)), horizontal=True, padding=0, behaviors=[row_nav()])
 def nav_items():
     n = app.current_page
     if n in (ARTIST, ALBUM, ARTALBUM):   # the artist / album (app.c: TEXT(4))
