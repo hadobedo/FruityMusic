@@ -301,7 +301,7 @@ static void test_tv_delay(void) {
 
 // The controller speaker through the game: your music handed over in 10 ms chunks whose times are a few ms off, the
 // writer looking at odd moments. What reaches the speaker must be the music in order, nothing dropped or filled in
-// (that was a crackle); the haptics haptics_feel ms ahead of it.
+// (that was a crackle), also when Haptics timing changes; the haptics haptics_feel ms ahead of it.
 static void test_speaker_stream(void) {
     printf("controller speaker stream\n");
     memset(&R, 0, sizeof R);
@@ -315,6 +315,7 @@ static void test_speaker_stream(void) {
     long fed = 0, got_n = 0;
     double t0 = 2.0;
     for (int g = 0; g < 500; g++) {
+        if (g == 300) haptics_feel(50);   // (Haptics timing changed mid-song: the haptics move, the speaker doesn't)
         double t = t0 + g * (HAP_GRAIN / 48000.0);
         while (fed * (1 / 48000.0) < t - t0 + 0.2) {   // a chunk handed over 150 ms (the car lead) before it's heard
             for (int i = 0; i < 480; i++) { double x = 0.25 * sin(2 * M_PI * 440 * (fed + i) / 48000.0); pcm[2 * i] = pcm[2 * i + 1] = (int16_t)(x * 32767); }
@@ -616,6 +617,86 @@ static void test_vehicle(void) {
     haptics_set(0, 60); haptics_active(HAPTICS_OFF);
 }
 
+// A setting changed mid-song (Haptics timing, haptics sync, the controller delay): heard and felt within a few grains,
+// not seconds later or at the next song. The samples carry their own position (a sawtooth), so what plays in each slot
+// says how far from its due time it is. The haptics: due + TV delay + sync - feel. The controller speaker: due + TV
+// delay only (Haptics timing moves the haptics alone), and nothing dropped, filled in or crackling around a change.
+#define SAW 16384
+static int saw_pos(float x, float scale) { return (int)lrintf(x * scale); }
+typedef struct { int at, feel, sync, tv; } tchange;
+static void run_timing(int speaker, const tchange *ch, int nch, int grains) {
+    memset(&R, 0, sizeof R);
+    hooked = 1;
+    haptics_vehicle(0); haptics_lead(150, 250);
+    haptics_set(!speaker, 100); haptics_active(HAPTICS_LIBRARY);
+    haptics_feel(ch[0].feel); haptics_sync(ch[0].sync); haptics_tv_delay(ch[0].tv);
+    haptics_padspk(speaker); haptics_padspk_gain(1); haptics_flush();
+    static float spk[HAP_GRAIN]; static void *spk_ptr = spk;
+    struct attr sa = { 0, 0, (uint64_t)(uintptr_t)&spk_ptr, 8 };
+    static int16_t pcm[480 * 2]; static float hv[480];
+    rng r = { 5 };
+    double t0 = 2.0; long fed = 0;
+    int c = 0, bad = 0, gaps = 0, jumps = 0, settle_worst = 0; double worst = 0;
+    int last_pos = -1;
+    for (int g = 0; g < grains; g++) {
+        if (c + 1 < nch && g == ch[c + 1].at) {
+            c++; haptics_feel(ch[c].feel); haptics_sync(ch[c].sync); haptics_tv_delay(ch[c].tv);
+        }
+        double t = t0 + g * (HAP_GRAIN / 48000.0);
+        while (fed / 48000.0 < t - t0 + 0.3) {   // 10 ms chunks handed over 150 ms (the car lead) before they're due
+            double due = t0 + 0.1 + fed / 48000.0;   // (the song starts 100 ms in: on time, not late from the start)
+            if (speaker) {
+                for (int i = 0; i < 480; i++) { int v = (int)((fed + i) % SAW) * 2 - SAW + 1; pcm[2 * i] = pcm[2 * i + 1] = (int16_t)v; }
+                haptics_feed_at(0, pcm, 480, due - 0.150 + (fed ? (U(&r) - 0.5) * 0.006 : 0));   // (+-3 ms after the first: chunk continuity takes it)
+            } else {
+                for (int i = 0; i < 480; i++) hv[i] = ((fed + i) % SAW + 1) * (0.5f / SAW);
+                haptics_push(hv, due, 480);
+            }
+            fed += 480;
+        }
+        double now = t - 0.010 - U(&r) * 0.003;
+        haptics_pump(now); haptics_pump(now + 0.002 + U(&r) * 0.002);
+        memset(spk, 0, sizeof spk); memset(grain, 0, sizeof grain);
+        if (speaker) { got.calls = 0; cave(0xABCD0002, &sa, 1); }
+        run_cave(1);
+        int want_ms = ch[c].tv + (speaker ? 0 : ch[c].sync - ch[c].feel);
+        int since = g - ch[c].at;   // grains since the last change
+        for (int i = 0; i < HAP_GRAIN; i++) {
+            float x = speaker ? spk[i] : grain[2 * i];
+            int pos = speaker ? (saw_pos(x, 32768) + SAW - 1) / 2 : saw_pos(x, 2.0f * SAW) - 1;
+            if (x == 0) { if (g > 60) gaps++; last_pos = -1; continue; }
+            if (last_pos >= 0 && (pos - last_pos + SAW) % SAW != 1) jumps++;
+            last_pos = pos;
+            if (g < 60 || since < 8) continue;   // (the start; after a change, the 6 grains already in the ring, then its fade)
+            // which sample plays here: due at t0 + n / 48000 with n = pos (mod SAW), the one nearest the slot's time
+            double slot = t + i / 48000.0, n0 = (slot - t0 - 0.1) * 48000.0;
+            double n = pos + SAW * floor((n0 - pos) / SAW + 0.5);
+            double off = slot - (t0 + 0.1 + n / 48000.0) - want_ms / 1000.0;
+            if (fabs(off) > worst) worst = fabs(off);
+            if (fabs(off) > 0.0015) { bad++; if (since > settle_worst) settle_worst = since; }
+        }
+    }
+    printf("  %s: worst %.2f ms off after 8 grains, %d samples off (up to %d grains after a change), %d gap samples, %d jumps\n",
+           speaker ? "speaker" : "haptics", worst * 1000, bad, settle_worst, gaps, jumps);
+    CHECK(!bad, "%s: %d samples more than 1.5 ms off the setting's timing, up to %d grains after a change", speaker ? "speaker" : "haptics", bad, settle_worst);
+    CHECK(!gaps, "%s: %d samples of silence", speaker ? "speaker" : "haptics", gaps);
+    // a short fade for each change that moves it (none for one that doesn't: Haptics timing leaves the speaker alone),
+    // and the odd one-sample nudge
+    int moves = 0;
+    for (int k = 1; k < nch; k++) moves += speaker ? ch[k].tv != ch[k - 1].tv : ch[k].tv + ch[k].sync - ch[k].feel != ch[k - 1].tv + ch[k - 1].sync - ch[k - 1].feel;
+    CHECK(jumps <= moves * (HAP_GRAIN + 16) + 32, "%s: %d samples out of order for %d changes that move it", speaker ? "speaker" : "haptics", jumps, moves);
+    haptics_padspk(0); haptics_feel(20); haptics_sync(0); haptics_tv_delay(0); haptics_set(0, 60); haptics_pump(sim_now); haptics_flush();
+}
+static void test_timing_change(void) {
+    printf("timing changed mid-song\n");
+    static const tchange hap[] = { { 0, 20, 0, 0 }, { 150, 60, 0, 0 }, { 300, 30, 0, 0 }, { 450, 30, 25, 0 }, { 600, 30, -15, 0 },
+                                   { 750, 30, -15, 90 }, { 900, 30, -15, 10 }, { 1050, 0, 0, 0 } };
+    run_timing(0, hap, sizeof hap / sizeof *hap, 1200);
+    static const tchange sp[] = { { 0, 20, 0, 0 }, { 150, 60, 0, 0 }, { 300, 0, 0, 0 }, { 450, 0, 40, 0 }, { 600, 40, 0, 120 },
+                                  { 750, 40, 0, 30 }, { 900, 10, 0, 0 } };
+    run_timing(1, sp, sizeof sp / sizeof *sp, 1050);
+}
+
 int main(int argc, char **argv) {
     __builtin_cpu_init();
     if (!__builtin_cpu_supports("avx")) { printf("haptics: this CPU has no AVX (the PS5's has): the cave tests can't run here\n"); return 0; }
@@ -627,6 +708,7 @@ int main(int argc, char **argv) {
     test_vehicle();
     test_mixer_clock();   // (after test_feed: it adds to the fed counter test_feed reads)
     test_speaker_stream();
+    test_timing_change();
     printf(fails ? "haptics: %d FAILED\n" : "haptics: passed\n", fails);
     return fails != 0;
 }

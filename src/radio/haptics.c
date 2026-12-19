@@ -5,8 +5,10 @@
 // input frame j - HWAVE_DELAY, and is due when that frame is heard: the chunk's own due time (now + the path's lead for
 // library audio; a game station's audio has already played) plus its place in the chunk. The writer asks for the
 // samples due when each ring slot reaches the actuators: now + what is queued ahead of it in the ring + the output's
-// own latency (HAP_OUT_LAT, a guess), less the TV's delay and haptics_sync_ms (> 0: later). The controller speaker in
-// the car (haptics_padspk) rides in the same ring slots, so it and the haptics leave the game in the same pass.
+// own latency (HAP_OUT_LAT, a guess), less the TV's delay. The controller speaker in the car (haptics_padspk) rides in
+// the same ring slots, so it and the haptics leave the game in the same pass. Each has its own reader in the queue: the
+// speaker's waits for the TV, the haptics' also haptics_sync_ms later (> 0) and haptics_feel ms earlier. A setting
+// changed mid-song moves its reader at once (a short fade from where it was), not one sample a grain.
 #include <math.h>
 #include <pthread.h>
 #include <stdatomic.h>
@@ -24,14 +26,18 @@
 static haptics_log_fn g_log;
 static atomic_int g_on, g_strength = 60, g_active, g_lead[2] = { 150, 250 }, g_sync, g_tvdelay;
 static pthread_mutex_t g_m = PTHREAD_MUTEX_INITIALIZER;
-static float g_qv[HQ], g_qs[HQ]; static double g_qd[HQ]; static long g_qw, g_qr;   // under g_m (g_qs: the speaker's sample)
+static float g_qv[HQ], g_qs[HQ]; static double g_qd[HQ]; static long g_qw, g_qlo;   // under g_m (g_qs: the speaker's sample;
+                                                                                     // g_qlo: the oldest still this stream's)
+// A reader in the queue (under g_m): where it is, locked on (in order, nudged a sample at a time) and how far off (s),
+// the offset it was last asked for (s: a change moves it at once) and the fade from where it was
+#define XF 256
+typedef struct { long r; int lock; double err, off; int have_off; long xr; int xn; } reader;
+static reader g_hr, g_sr;   // the haptics', the speaker's
 static float g_sdl[HWAVE_DELAY]; static int g_sdi;   // the speaker's delay line: its sample j is input j - HWAVE_DELAY, as the haptics' (under g_m)
 static atomic_int g_spk; static atomic_uint g_spkgain = 0x3F800000u;   // the controller speaker through the game (haptics_padspk)
 static atomic_long g_spk_fed;
 static double g_next_due[4];   // where each path's last chunk ended (under g_m): the next one carries on from there
-static int g_lock; static double g_err;   // the writer's continuous reading (under g_m): locked on, and how far off (s)
 #define FEEL_MAX 80
-static float g_pdl[FEEL_MAX * HAP_RATE / 1000]; static int g_pdi;   // the speaker's delay behind the haptics (the writer's)
 static atomic_int g_feel = 20;   // ms the haptics come ahead of the sound (touch is felt a little later than it's heard)
 static atomic_long g_spk_slips;
 static hwave G; static int G_init;                                     // under g_m
@@ -116,10 +122,12 @@ static hwave_cfg cfg_now(void) {
     return c;
 }
 
-void haptics_reset_queue(void) { pthread_mutex_lock(&g_m); g_qr = g_qw; g_lock = 0; pthread_mutex_unlock(&g_m); }
+static void rd_reset(reader *q) { q->r = g_qw; q->lock = 0; q->xn = 0; }
+static void reset_locked(void) { rd_reset(&g_hr); rd_reset(&g_sr); g_qlo = g_qw; }
+void haptics_reset_queue(void) { pthread_mutex_lock(&g_m); reset_locked(); pthread_mutex_unlock(&g_m); }
 void haptics_flush(void) {
     pthread_mutex_lock(&g_m);
-    g_qr = g_qw; memset(g_sdl, 0, sizeof g_sdl); g_lock = 0; memset(g_next_due, 0, sizeof g_next_due);
+    reset_locked(); memset(g_sdl, 0, sizeof g_sdl); memset(g_next_due, 0, sizeof g_next_due);
     if (G_init) hwave_reset(&G);
     pthread_mutex_unlock(&g_m);
 }
@@ -182,7 +190,9 @@ int haptics_station(void) { return atomic_load(&g_on) && atomic_load(&g_active) 
 static void push_locked(const float *v, const float *sp, double due0, long n) {
     for (long i = 0; i < n; i++) {
         long w = g_qw;
-        if (w - g_qr >= HQ) { g_qr = w - HQ + 1; atomic_fetch_add(&g_dropped, 1); }   // (nobody takes them: the oldest go)
+        if (w - g_hr.r >= HQ) { g_hr.r = w - HQ + 1; g_hr.xn = 0; atomic_fetch_add(&g_dropped, 1); }   // (nobody takes them: the oldest go)
+        if (w - g_sr.r >= HQ) { g_sr.r = w - HQ + 1; g_sr.xn = 0; }
+        if (w - g_qlo >= HQ) g_qlo = w - HQ + 1;
         g_qv[w % HQ] = v ? v[i] : 0; g_qs[w % HQ] = sp ? sp[i] : 0; g_qd[w % HQ] = due0 + i / (double)HAP_RATE;
         g_qw = w + 1;
     }
@@ -218,38 +228,64 @@ void haptics_feed_at(int path, const int16_t *pcm, long frames, double when) {
     pthread_mutex_unlock(&g_m);
 }
 
-static int take2(double t_first, float *out, float *sp, int n, int cont) {
+// A setting moved this reader's offset (s, as subtracted from the slots' time): it goes there at once, not a sample a
+// grain (that took seconds, and an earlier one never came: in order, late samples aren't dropped). It fades over XF
+// samples from where it was. Later (off up): back in the queue, what's still this stream's. Earlier: ahead, what's
+// queued; past that it's placed by time again.
+static void rd_offset(reader *q, double off) {
+    if (q->have_off && off != q->off && q->lock) {
+        long d = lround((off - q->off) * HAP_RATE), to = q->r - d;
+        long lo = g_qlo > g_qw - HQ + 1 ? g_qlo : g_qw - HQ + 1;
+        if (to < lo) to = lo;   // (not that much kept: as far back as there is, the lock's nudges do the rest)
+        if (to >= g_qw) q->lock = 0;
+        else { q->xr = q->r; q->xn = XF; q->r = to; }
+    }
+    q->off = off; q->have_off = 1;
+}
+static int take2(reader *q, const float *src, double t_first, float *out, int n, int cont) {
     int ours = 0;
     pthread_mutex_lock(&g_m);
-    if (cont && g_lock && g_qr < g_qw) {   // locked on: the samples in order, the timing kept by one sample at a time
-        double e = g_qd[g_qr % HQ] - t_first;   // (> 0: the queue's next sample is for later than these slots)
+    if (cont && q->lock && q->r < g_qw) {   // locked on: the samples in order, the timing kept by one sample at a time
+        double e = g_qd[q->r % HQ] - t_first;   // (> 0: the queue's next sample is for later than these slots)
         if (fabs(e) < 0.040) {
-            g_err += (e - g_err) * 0.05;          // (each look is off by up to a grain: the game takes 256 at a time)
-            int slip = g_err > 0.0015 ? 1 : g_err < -0.0015 ? -1 : 0;
-            if (slip) { atomic_fetch_add(&g_spk_slips, 1); g_err -= slip / (double)HAP_RATE; }
-            if (slip < 0 && g_qr + 1 < g_qw) { g_qr++; atomic_fetch_add(&g_dropped, 1); }   // late: one sample skipped
+            q->err += (e - q->err) * 0.05;          // (each look is off by up to a grain: the game takes 256 at a time)
+            int slip = q->err > 0.0015 ? 1 : q->err < -0.0015 ? -1 : 0;
+            if (slip) { atomic_fetch_add(&g_spk_slips, 1); q->err -= slip / (double)HAP_RATE; }
+            if (slip < 0 && q->r + 1 < g_qw) { q->r++; if (q == &g_hr) atomic_fetch_add(&g_dropped, 1); }   // late: one sample skipped
             for (int k = 0; k < n; k++) {
-                if (slip > 0 && k == n / 2) { out[k] = k ? out[k - 1] : 0; if (sp) sp[k] = k ? sp[k - 1] : 0; continue; }   // early: one held
-                if (g_qr >= g_qw) { out[k] = 0; if (sp) sp[k] = 0; g_lock = 0; continue; }
-                out[k] = g_qv[g_qr % HQ]; if (sp) sp[k] = g_qs[g_qr % HQ]; g_qr++; ours++;
+                float v;
+                if (slip > 0 && k == n / 2) v = k ? out[k - 1] : 0;   // early: one held
+                else if (q->r >= g_qw) { v = 0; q->lock = 0; }
+                else { v = src[q->r % HQ]; q->r++; ours++; }
+                if (q->xn > 0) {   // a setting moved it: from where it was to where it is now, over XF samples
+                    float old = q->xr < g_qw ? src[q->xr % HQ] : 0, a = (float)(XF - q->xn + 1) / (XF + 1);
+                    v = old + (v - old) * a; q->xr++; q->xn--;
+                }
+                out[k] = v;
             }
             pthread_mutex_unlock(&g_m);
             return ours;
         }
-        g_lock = 0;   // too far off (a seek, a stall): placed by time again
+        q->lock = 0;   // too far off (a seek, a stall): placed by time again
     }
+    q->xn = 0;
     int last = 0;
     for (int k = 0; k < n; k++) {
         double t = t_first + k / (double)HAP_RATE;
-        while (g_qr < g_qw && g_qd[g_qr % HQ] < t - HAP_LATE) { g_qr++; atomic_fetch_add(&g_dropped, 1); }   // too late now
-        if (g_qr < g_qw && g_qd[g_qr % HQ] <= t + HAP_EARLY + 0.25 / HAP_RATE) { out[k] = g_qv[g_qr % HQ]; if (sp) sp[k] = g_qs[g_qr % HQ]; g_qr++; ours++; last = 1; }
-        else { out[k] = 0; if (sp) sp[k] = 0; last = 0; }   // nothing due yet (or nothing at all)
+        while (q->r < g_qw && g_qd[q->r % HQ] < t - HAP_LATE) { q->r++; if (q == &g_hr) atomic_fetch_add(&g_dropped, 1); }   // too late now
+        if (q->r < g_qw && g_qd[q->r % HQ] <= t + HAP_EARLY + 0.25 / HAP_RATE) { out[k] = src[q->r % HQ]; q->r++; ours++; last = 1; }
+        else { out[k] = 0; last = 0; }   // nothing due yet (or nothing at all)
     }
-    if (cont && last && g_qr < g_qw) { g_lock = 1; g_err = 0; }   // the stream going on at the end: in order from here
+    if (cont && last && q->r < g_qw) { q->lock = 1; q->err = 0; }   // the stream going on at the end: in order from here
     pthread_mutex_unlock(&g_m);
     return ours;
 }
-int haptics_take(double t_first, float *out, int n) { return take2(t_first, out, NULL, n, 0); }
+static int take_at(reader *q, const float *src, double off, double t_slots, float *out, int n) {
+    pthread_mutex_lock(&g_m); rd_offset(q, off); pthread_mutex_unlock(&g_m);
+    return take2(q, src, t_slots - off, out, n, 1);
+}
+static void rd_idle(reader *q) { pthread_mutex_lock(&g_m); rd_reset(q); pthread_mutex_unlock(&g_m); }
+int haptics_take(double t_first, float *out, int n) { return take2(&g_hr, g_qv, t_first, out, n, 0); }
 
 int haptics_pump(double now) {
     if (!game_haptics_ring()) return -1;
@@ -278,16 +314,15 @@ int haptics_pump(double now) {
     int n = HAP_TARGET - (int)avail;
     float buf[HAP_TARGET], sp[HAP_TARGET];
     // the slots go out now + what is queued ahead of them: they get the samples due then, less the TV's delay (the
-    // controller waits for the TV) and haptics_sync (> 0: later). The speaker's samples ride in the same slots.
-    // The haptics come haptics_feel ms ahead of the sound: the slots take samples that much earlier, and the
-    // speaker's go through a delay line that long, so the speaker stays where it was (with the TV).
-    int feel = atomic_load(&g_feel), fl = feel * HAP_RATE / 1000;
-    double t_first = now + avail / (double)HAP_RATE + HAP_OUT_LAT - (atomic_load(&g_sync) + atomic_load(&g_tvdelay) + feel) / 1000.0;
-    int ours = take2(t_first, buf, sp, n, 1), pk = 0;
-    if (wspk && fl > 0) {
-        if (g_pdi >= fl) g_pdi = 0;
-        for (int k = 0; k < n; k++) { float x = sp[k]; sp[k] = g_pdl[g_pdi]; g_pdl[g_pdi] = x; if (++g_pdi >= fl) g_pdi = 0; }
-    }
+    // controller waits for the TV). The speaker's samples ride in the same slots, read where they're due with the TV;
+    // the haptics' haptics_sync later (> 0) and haptics_feel earlier (touch is felt a little after it's heard).
+    double t_slots = now + avail / (double)HAP_RATE + HAP_OUT_LAT, tv = atomic_load(&g_tvdelay) / 1000.0;
+    double hoff = tv + (atomic_load(&g_sync) - atomic_load(&g_feel)) / 1000.0;
+    int ours = 0, pk = 0;
+    if (won) ours = take_at(&g_hr, g_qv, hoff, t_slots, buf, n);
+    else { rd_idle(&g_hr); memset(buf, 0, n * sizeof *buf); }
+    if (wspk) { int o = take_at(&g_sr, g_qs, tv, t_slots, sp, n); if (!won) ours = o; }
+    else rd_idle(&g_sr);
     if (wspk) {   // the speaker: its level, kept to -1..1 (a bad sample must never reach the game's mix)
         uint32_t gb = atomic_load(&g_spkgain); float g; memcpy(&g, &gb, 4);
         for (int k = 0; k < n; k++) { float v = sp[k] * g; sp[k] = v == v ? (v > 1 ? 1 : v < -1 ? -1 : v) : 0; }
@@ -300,7 +335,7 @@ int haptics_pump(double now) {
         buf[k] = v == v ? (v > HWAVE_CAP_MAX ? HWAVE_CAP_MAX : v < -HWAVE_CAP_MAX ? -HWAVE_CAP_MAX : v) : 0;
     }
     g_vcur = haptics_ramp(g_vcur, vtarget(), buf, n);   // vehicle only: its gain (1 otherwise: unchanged)
-    rec_put(t_first, buf, n, g_vcur);
+    rec_put(t_slots - hoff, buf, n, g_vcur);
     for (int k = 0; k < n; k++) { int q = (int)(fabsf(buf[k]) * 10000); if (q > pk) pk = q; }
     if (pk > atomic_load(&g_peak_q)) atomic_store(&g_peak_q, pk);
     uint32_t at = h.wpos % HAP_RING_N, first = (uint32_t)n < HAP_RING_N - at ? (uint32_t)n : HAP_RING_N - at;

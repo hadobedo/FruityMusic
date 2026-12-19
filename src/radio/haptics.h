@@ -34,7 +34,7 @@ int  haptics_start(haptics_log_fn log);      // the ring writer thread: 0 ok
 void haptics_set(int on, int strength);      // on 0/1; strength 1..100 (% of the waveform's highest cap)
 void haptics_lead(int car_ms, int foot_ms);  // from handing the PCM over to hearing it (as rumble_lead)
 void haptics_tv_delay(int ms);               // the TV's delay (the controller delay setting): the actuators wait as long
-void haptics_sync(int ms);                   // > 0: the actuators later, < 0: earlier (radio.txt haptics_sync_ms)
+void haptics_sync(int ms);                   // > 0: the actuators later, < 0: earlier (radio.txt haptics_sync_ms; not the speaker)
 enum { HAPTICS_OFF, HAPTICS_LIBRARY, HAPTICS_STATION };   // (the same values as RUMBLE_OFF / _LIBRARY / _STATION)
 void haptics_active(int source);
 int  haptics_on(void);
@@ -50,7 +50,8 @@ void haptics_flush(void);                    // a skip / seek: what was queued w
 void haptics_padspk(int on);
 void haptics_padspk_gain(float gain);
 int  haptics_padspk_on(void);
-void haptics_feel(int ms);   // the haptics this many ms ahead of the controller speaker and the TV (0..80, 20 at first)
+void haptics_feel(int ms);   // the haptics this many ms ahead of the controller speaker and the TV (0..80, 20 at first);
+                             // it, haptics_sync and haptics_tv_delay apply mid-song, within the ring's 6 grains
 int  haptics_feel_ms(void);
 void haptics_stats(char *out, int n);
 
