@@ -1,9 +1,9 @@
 {
   "slug": "fruityfish_radio",
   "name": "FruityMusic radio",
-  "version": "0.4.1",
+  "version": "0.4.2",
   "description": "Radio on foot and on the DualSense, plus Jellyfin, Plex and local music",
-  "changes": "Fixed HD Haptics feeling a bit late, and music on the controller now lines up with them",
+  "changes": "Haptics timing, haptics sync and the controller delay now change right away, and Haptics timing no longer works backwards",
   "kind": "payload",
   "start": "game",
   "stop": "clean",

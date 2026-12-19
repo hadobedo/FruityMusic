@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.5.2
+
+- **Haptics timing, haptics sync and the controller speaker's delay now change right away, mid-song**
+- Fixed Haptics timing working backwards: higher numbers now make the haptics come earlier, and the controller speaker stays in time with the TV. If you changed it in 0.5.1, check it again. Update FruityMusic radio to 0.4.2 as well
+- After you pick a tab, Left and Right keep moving between tabs until you go up or down
+- Built on [FruitBasket 0.3.6](https://github.com/hadobedo/FruitBasket/releases/tag/v0.3.6)
+
 ## 0.5.1
 
 - Fixed HD Haptics feeling a bit late, mostly on internet radio

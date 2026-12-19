@@ -98,7 +98,7 @@ def tab_bar():
         def look(on): return [image('IMG_Tab', app.picture(glyph(kind), 128, fit=True), LP(pt(28), pt(28), ha='HALIGN_CENTER', m=(0, pt(5), 0, 0)), color=ACCENT if on else TAB_GRAY),
                               label('TXT_Tab', name, 'WIDGET_SUBHEADER_TEXT', LP(ha='HALIGN_CENTER', va='VALIGN_BOTTOM', m=(0, 0, 0, pt(3))), color=ACCENT if on else TAB_GRAY, size=pt(10))]
         on = panel('PAN_On', look(True), FILL(), binding=bind_alpha(PAGE(), {p: 100 for p in cur}, default=0))
-        items.append(panel('TAB_%d' % i, [rect('RECT_Hilite', color=HILITE, lp=FILL(), binding=focus_binding())] + look(False) + [on], LP(w, TAB_H), page_link(page)))
+        items.append(panel('TAB_%d' % i, [rect('RECT_Hilite', color=HILITE, lp=FILL(), binding=focus_binding())] + look(False) + [on], LP(w, TAB_H), ui.tab_link(page)))
     tabs = stack('STACK_Tabs', items, LP(ha='HALIGN_CENTER'), horizontal=True, padding=0, behaviors=[row_nav(restore=True)])
     return [panel('PAN_TabBar', [rect('RECT_TabBg', color=CELL, lp=FILL()), rect('RECT_TabTop', color=HAIR, lp=LP(h=3)), tabs], LP(h=TAB_H, va='VALIGN_BOTTOM'))]
 
@@ -187,8 +187,8 @@ app = App(name='FruityMusic', slug='fruityfish', glyph='NOTIFICATION_HEADPHONES'
           title=' ', header_style='WIDGET_HEADER_TEXT', header_color=INK, header_bg=CELL, background=lambda n: BG if n == NOW else BG,
           header_items=nav_items, footer_items=tab_bar, footer_height=TAB_H, tab_hotkey=len(TABS),
           about=ABOUT, credits=CREDITS, credits_color=GRAY, no_credits=(NOW,),
-          parents=PARENTS, version='0.5.1', focus_first=('BTN_FF_PLAYPAUSE',),   # (Now Playing starts on Play / Pause)
-          changes='Haptics line up with the music, a Haptics timing setting, simpler Settings. Update the radio too',
+          parents=PARENTS, version='0.5.2', focus_first=('BTN_FF_PLAYPAUSE',),   # (Now Playing starts on Play / Pause)
+          changes='Haptics timing changes right away and no longer works backwards. Update the radio too',
           requires=[('FruityMusic radio', 'github.com/hadobedo/FruityMusic')],
           depends=['fruityfish_radio'],   # the radio payload (repo/fruitymusic.json: ../FruityMusic). Slugs kept from 0.1: installs update in place
           description="The music player Rockstar should've made... Radio control, on foot, DualSense, Jellyfin, Plex")   # (stores keep 95 characters)
