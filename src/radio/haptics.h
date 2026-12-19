@@ -10,18 +10,24 @@
 
 #define HAP_MAGIC    0x31504148u   // ring +0: "HAP1" = mix (anything else: the game's grains go out untouched)
 #define HAP_RING_N   2048          // ring frames (mono float: both actuators get the same)
-#define HAP_HDR      0x40u         // the samples start here
-#define HAP_BYTES    (HAP_HDR + HAP_RING_N * 4u)
+#define HAP_HDR      0x80u         // the samples start here
+#define HAP_SPK      (HAP_HDR + HAP_RING_N * 4u)   // the controller speaker's samples (mono float, the same positions)
+#define HAP_BYTES    (HAP_SPK + HAP_RING_N * 4u)
+#define HAP_SPK_MAGIC    0x314B5053u   // ring +0x34: "SPK1" = the speaker ring goes into the game's pad speaker grain too
 #define HAP_GRAIN    256           // frames per grain the game submits (48 kHz: 5.33 ms)
-#define HAP_TARGET   (3 * HAP_GRAIN)   // frames kept queued ahead of the game (16 ms)
+#define HAP_TARGET   (6 * HAP_GRAIN)   // frames kept queued ahead of the game (32 ms: the writer may be late by 20 ms and the game still finds a grain)
 #define HAP_RATE     48000
 
 // The ring's header (game.c's cave writes rpos and the counters; we write on and wpos)
 typedef struct {
     uint32_t on, wpos, rpos, calls, mixed, empty, bad, peak_bits;
     uint64_t port, pcm;
-    uint32_t nattr, pad[3];
+    uint32_t nattr, spk_on, spk_mixed, spk_empty;
+    uint32_t pending, spk_calls, spk_bad, pad2;
+    uint64_t spk_pcm;
+    uint8_t rest[0x80 - 0x58];
 } hap_hdr;
+_Static_assert(sizeof(hap_hdr) == HAP_HDR, "hap_hdr");
 
 typedef void (*haptics_log_fn)(const char *fmt, ...);
 int  haptics_start(haptics_log_fn log);      // the ring writer thread: 0 ok
@@ -38,6 +44,14 @@ int  haptics_station(void);                  // 1: game station audio is wanted 
 void haptics_feed(int path, const int16_t *pcm, long frames);
 void haptics_feed_at(int path, const int16_t *pcm, long frames, double when);   // handed over at when (CLOCK_MONOTONIC s)
 void haptics_flush(void);                    // a skip / seek: what was queued won't be heard
+// The controller speaker in the car, through the game's own pad speaker port in the same pass as the haptics (the
+// cave mixes the speaker ring into its grain): your music only, timed exactly as the haptics. on: wanted now (in the
+// car, the controller copy on, your music); gain: its level 0..1 (the controller's volume and the game's duck).
+void haptics_padspk(int on);
+void haptics_padspk_gain(float gain);
+int  haptics_padspk_on(void);
+void haptics_feel(int ms);   // the haptics this many ms ahead of the controller speaker and the TV (0..80, 20 at first)
+int  haptics_feel_ms(void);
 void haptics_stats(char *out, int n);
 
 // ---- the parts the thread is made of (tests/haptics.c drives them without a game) ----

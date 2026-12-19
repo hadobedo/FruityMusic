@@ -131,6 +131,7 @@ int kernel_set_vmem_protection(pid_t p, intptr_t a, size_t n, int prot) { (void)
 int game_mute_write(const uint64_t *list) { (void)list; return 0; }
 int game_phys_rw(uint64_t a, void *v, size_t n, int w) { (void)a; (void)v; (void)n; (void)w; return -1; }   // (the normal copy)
 int haptics_on(void) { return 1; }
+int haptics_padspk_on(void) { return 0; }
 int haptics_station(void) { return 0; }
 void haptics_flush(void) {}
 void haptics_feed(int path, const int16_t *pcm, long frames) { (void)path; (void)pcm; (void)frames; }

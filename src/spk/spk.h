@@ -17,3 +17,4 @@ void spk_padvol(int vol);  // the controller's own volume 0..100 (-1: as the TV)
 int  spk_version(void);    // the connected service's version, 0 = none
 void spk_capture(void);   // diagnostics: 20 s of the car copy to DATA_DIR/carcopy.wav
 int  spk_mode(void);       // 0 the game's radio only, 1 on foot (the service plays ours), 2 in the car (the controller's copy)
+void spk_gamepath(int on);   // your music in the car on the controller through the game's pad speaker port (1, the default) or this service's car copy (0)

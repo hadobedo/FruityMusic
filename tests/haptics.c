@@ -47,6 +47,8 @@ static cave_fn cave;
 static float grain[2 * HAP_GRAIN];
 static void *grain_ptr = grain;
 static struct attr at[3];
+static uint8_t fdev[0x3D170] __attribute__((aligned(16)));   // the game's audio device: its two pad ports
+static void *fdevp = fdev;                                    // where the game keeps the pointer to it (DEVP)
 static int run_cave(uint32_t n) {   // the game's call: attribute 0 = the PCM (a pointer to the grain pointer, size 8)
     at[0] = (struct attr){ 0, 0, (uint64_t)(uintptr_t)&grain_ptr, 8 };
     at[1] = (struct attr){ 8, 0, 0, 4 }; at[2] = (struct attr){ 8, 0, 0, 4 };
@@ -68,7 +70,9 @@ static void test_cave(const char *bin) {
     void *mem = mmap(NULL, 4096, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     if (mem == MAP_FAILED) { fails++; printf("  FAIL: no executable memory\n"); return; }
     uint8_t code[HAP_TPL_N];
-    hap_code(code, (uint64_t)(uintptr_t)&R, (uint64_t)(uintptr_t)fake_setattr);
+    hap_code(code, (uint64_t)(uintptr_t)&R, (uint64_t)(uintptr_t)fake_setattr, (uint64_t)(uintptr_t)&fdevp);
+    CHECK(hap_code_orig(code) == (uint64_t)(uintptr_t)fake_setattr, "hap_code_orig doesn't find the library function");
+    { uint64_t hp = 0xABCD0001, sp = 0xABCD0002; memcpy(fdev + 0x3CF30, &hp, 8); memcpy(fdev + 0x3CF08, &sp, 8); }
     memcpy(mem, code, sizeof code);
     cave = (cave_fn)mem;
     if (bin) {
@@ -109,9 +113,9 @@ static void test_cave(const char *bin) {
     grain_ptr = NULL; run_cave(1); grain_ptr = grain;
     CHECK(!memcmp(grain, orig, sizeof grain) && R.h.bad == 2, "a null grain: touched");
     at[0].size = 4;
-    { at[0] = (struct attr){ 0, 0, (uint64_t)(uintptr_t)&grain_ptr, 4 }; got.calls = 0; cave(7, at, 1); }
+    { at[0] = (struct attr){ 0, 0, (uint64_t)(uintptr_t)&grain_ptr, 4 }; got.calls = 0; cave(0xABCD0001, at, 1); }
     CHECK(!memcmp(grain, orig, sizeof grain) && R.h.bad == 3 && got.calls == 1, "a size-4 attribute 0: touched");
-    { at[0] = (struct attr){ 3, 0, (uint64_t)(uintptr_t)&grain_ptr, 8 }; got.calls = 0; cave(7, at, 1); }
+    { at[0] = (struct attr){ 3, 0, (uint64_t)(uintptr_t)&grain_ptr, 8 }; got.calls = 0; cave(0xABCD0001, at, 1); }
     CHECK(!memcmp(grain, orig, sizeof grain) && R.h.bad == 4 && got.calls == 1, "another attribute first: touched");
 
     // a mix, across the end of the ring and of the 32-bit positions
@@ -160,6 +164,64 @@ static void test_cave(const char *bin) {
     v[R.h.rpos % HAP_RING_N] = 0.5f; R.h.wpos = R.h.rpos + HAP_GRAIN;
     run_cave(1);
     CHECK(fabsf(grain[0] - 0.95f) < 1e-6f && fabsf(grain[1] - -0.925f) < 1e-6f, "headroom: %f %f", grain[0], grain[1]);
+
+    // any other port (the main mix, objects), and no device yet: straight through, nothing counted or touched
+    {
+        uint32_t c0 = R.h.calls, b0 = R.h.bad; R.h.wpos = R.h.rpos + HAP_GRAIN;
+        at[0] = (struct attr){ 0, 0, (uint64_t)(uintptr_t)&grain_ptr, 8 }; got.calls = 0;
+        int rv = cave(7, at, 1);
+        CHECK(rv == 0x1234 && got.calls == 1 && got.port == 7 && R.h.calls == c0 && R.h.bad == b0, "another port: not straight through");
+        fdevp = NULL; got.calls = 0; rv = cave(0xABCD0001, at, 1); fdevp = fdev;
+        CHECK(rv == 0x1234 && got.calls == 1 && R.h.calls == c0, "no device: not straight through");
+    }
+
+    // the controller speaker: its port's call comes first in the pass, then the haptics' (one read position for both)
+    {
+        static float spk[HAP_GRAIN], sorig[HAP_GRAIN];
+        static void *spk_ptr = spk;
+        float *sv = (float *)(R.b + HAP_SPK), *hv = ring_v();
+        struct attr sa = { 0, 0, (uint64_t)(uintptr_t)&spk_ptr, 8 };
+        #define SPK_CALL() do { got.calls = 0; int rv_ = cave(0xABCD0002, &sa, 1); \
+            CHECK(rv_ == 0x1234 && got.calls == 1 && got.port == 0xABCD0002 && got.attrs == &sa, "speaker: the call changed"); } while (0)
+        for (int i = 0; i < HAP_GRAIN; i++) { spk[i] = sorig[i] = (2 * U(&r) - 1) * 0.5f; sv[(R.h.rpos + i) % HAP_RING_N] = (2 * U(&r) - 1); }
+        for (int i = 0; i < 2 * HAP_GRAIN; i++) grain[i] = orig[i] = 0.1f;
+        // off: untouched
+        R.h.on = 0; R.h.spk_on = 0; R.h.wpos = R.h.rpos + HAP_GRAIN;
+        SPK_CALL();
+        CHECK(!memcmp(spk, sorig, sizeof spk) && R.h.spk_calls == 0, "speaker off: touched");
+        // the speaker only (the haptics off): the speaker's grain mixed, then the haptics call moves the read position on
+        R.h.spk_on = HAP_SPK_MAGIC;
+        uint32_t r0 = R.h.rpos, m0 = R.h.mixed;
+        SPK_CALL();
+        int ok = 1;
+        for (int i = 0; i < HAP_GRAIN; i++) if (spk[i] != model(sorig[i], sv[(r0 + i) % HAP_RING_N])) ok = 0;
+        CHECK(ok, "speaker: the speaker's grain differs from the model");
+        CHECK(R.h.rpos == r0 && R.h.pending == 1 && R.h.spk_mixed == 1 && R.h.spk_calls == 1, "speaker: moved on before the haptics");
+        run_cave(1);
+        CHECK(!memcmp(grain, orig, sizeof grain) && R.h.mixed == m0, "speaker only: the haptics' grain was touched");
+        CHECK(R.h.rpos == r0 + HAP_GRAIN && R.h.pending == 0, "speaker only: the read position (%x)", R.h.rpos);
+        // both: the same grain of the ring for the two
+        for (int i = 0; i < HAP_GRAIN; i++) { spk[i] = sorig[i] = 0; hv[(R.h.rpos + i) % HAP_RING_N] = 0.25f; sv[(R.h.rpos + i) % HAP_RING_N] = 0.5f; }
+        R.h.on = HAP_MAGIC; R.h.wpos = R.h.rpos + HAP_GRAIN; r0 = R.h.rpos;
+        SPK_CALL(); run_cave(1);
+        CHECK(R.h.rpos == r0 + HAP_GRAIN && spk[7] == 0.5f && fabsf(grain[14] - model(0.1f, 0.25f)) < 1e-7f, "both: one read position, both mixed");
+        // a pass with no haptics call (no haptics port): the next speaker call moves on first
+        for (int i = 0; i < 2 * HAP_GRAIN; i++) sv[(R.h.rpos + i) % HAP_RING_N] = i < HAP_GRAIN ? 0.2f : 0.4f;
+        R.h.wpos = R.h.rpos + 2 * HAP_GRAIN; r0 = R.h.rpos;
+        memset(spk, 0, sizeof spk); SPK_CALL();
+        memset(spk, 0, sizeof spk); SPK_CALL();
+        CHECK(R.h.rpos == r0 + HAP_GRAIN && spk[3] == 0.4f && R.h.pending == 1, "no haptics call: the speaker didn't move on (%x, %f)", R.h.rpos - r0, spk[3]);
+        // too little queued: untouched, counted
+        R.h.pending = 0; R.h.wpos = R.h.rpos + HAP_GRAIN - 1; uint32_t e0 = R.h.spk_empty; spk[0] = 0.3f;
+        SPK_CALL();
+        CHECK(spk[0] == 0.3f && R.h.spk_empty == e0 + 1 && R.h.pending == 0, "speaker, too little queued: touched");
+        // not a PCM attribute: counted
+        sa.size = 4; uint32_t sb0 = R.h.spk_bad; SPK_CALL(); sa.size = 8;
+        CHECK(R.h.spk_bad == sb0 + 1, "speaker, not PCM: not counted");
+        #undef SPK_CALL
+        R.h.spk_on = 0; R.h.on = 0; R.h.pending = 0;
+        printf("  controller speaker: mixed at the haptics' read position, in the same pass\n");
+    }
     // (kept mapped: the writer test runs the cave too)
 }
 
@@ -206,7 +268,7 @@ static void test_tv_delay(void) {
     memset(&R, 0, sizeof R);
     R.h.rpos = R.h.wpos = 0; R.h.on = 0;
     hooked = 1;
-    haptics_set(1, 60); haptics_active(HAPTICS_LIBRARY); haptics_sync(0); haptics_tv_delay(220); haptics_reset_queue();
+    haptics_set(1, 60); haptics_active(HAPTICS_LIBRARY); haptics_sync(0); haptics_feel(0); haptics_tv_delay(220); haptics_reset_queue();
     static float s[48000];
     memset(s, 0, sizeof s);
     for (int p = 0; p < 10; p++) for (int i = 0; i < 48; i++) s[p * 4800 + i] = 0.3f;
@@ -237,6 +299,48 @@ static void test_tv_delay(void) {
     haptics_set(0, 60); haptics_pump(sim_now);
 }
 
+// The controller speaker through the game: your music handed over in 10 ms chunks whose times are a few ms off, the
+// writer looking at odd moments. What reaches the speaker must be the music in order, nothing dropped or filled in
+// (that was a crackle); the haptics haptics_feel ms ahead of it.
+static void test_speaker_stream(void) {
+    printf("controller speaker stream\n");
+    memset(&R, 0, sizeof R);
+    hooked = 1;
+    haptics_set(1, 100); haptics_active(HAPTICS_LIBRARY); haptics_sync(0); haptics_feel(20); haptics_tv_delay(0); haptics_lead(150, 250);
+    haptics_padspk(1); haptics_padspk_gain(1); haptics_flush();
+    static int16_t pcm[480 * 2];
+    static float spk[HAP_GRAIN], out[48000 * 3]; static void *spk_ptr = spk;
+    struct attr sa = { 0, 0, (uint64_t)(uintptr_t)&spk_ptr, 8 };
+    rng r = { 99 };
+    long fed = 0, got_n = 0;
+    double t0 = 2.0;
+    for (int g = 0; g < 500; g++) {
+        double t = t0 + g * (HAP_GRAIN / 48000.0);
+        while (fed * (1 / 48000.0) < t - t0 + 0.2) {   // a chunk handed over 150 ms (the car lead) before it's heard
+            for (int i = 0; i < 480; i++) { double x = 0.25 * sin(2 * M_PI * 440 * (fed + i) / 48000.0); pcm[2 * i] = pcm[2 * i + 1] = (int16_t)(x * 32767); }
+            double when = t0 - 0.150 + fed / 48000.0 + (U(&r) - 0.5) * 0.008;   // (+-4 ms)
+            haptics_feed_at(0, pcm, 480, when); fed += 480;
+        }
+        double now = t - 0.010 - U(&r) * 0.004;
+        haptics_pump(now); haptics_pump(now + 0.002 + U(&r) * 0.002);
+        memset(spk, 0, sizeof spk);
+        got.calls = 0; cave(0xABCD0002, &sa, 1);
+        game_grain(grain, g); run_cave(1);
+        if (g >= 100) { memcpy(out + got_n, spk, sizeof spk); got_n += HAP_GRAIN; }   // (after a settle)
+    }
+    int jumps = 0, zeros = 0; float worst = 0;
+    for (long i = 1; i < got_n; i++) {
+        float d = fabsf(out[i] - out[i - 1]); if (d > worst) worst = d;
+        if (d > 0.03f) jumps++;                                    // (a 440 Hz tone at 0.25 moves 0.0144 a sample at most)
+        if (out[i] == 0 && out[i - 1] == 0) zeros++;
+    }
+    char st[900]; haptics_stats(st, sizeof st);
+    const char *nud = strstr(st, "nudged ");
+    printf("  %ld samples, largest step %.4f, jumps %d, filled %d; %.24s\n", got_n, worst, jumps, zeros, nud ? nud : "?");
+    CHECK(got_n > 40000 && !jumps && !zeros, "the speaker's music has %d jumps and %d filled samples", jumps, zeros);
+    haptics_padspk(0); haptics_feel(20); haptics_set(0, 60); haptics_pump(sim_now); haptics_flush();
+}
+
 // Your music timed by the mixer's clock (path 3): due when the game takes its first frame, no lead added (path 0 is
 // "handed over now, heard lead ms later"); output j is input j - HWAVE_DELAY's, as on every path
 static double first_due(int path, double when) {
@@ -265,7 +369,7 @@ static void test_writer(void) {
     hooked = 1;
     haptics_set(1, 60);
     haptics_active(HAPTICS_LIBRARY);
-    haptics_sync(0);
+    haptics_sync(0); haptics_feel(0);
     haptics_reset_queue();
     // a click train: one 1 ms pulse of 0.3 every 100 ms, due from t = 1.0
     static float s[48000];
@@ -521,7 +625,8 @@ int main(int argc, char **argv) {
     test_tv_delay();
     test_feed();
     test_vehicle();
-    test_mixer_clock();   // (last: it adds to the fed counter test_feed reads)
+    test_mixer_clock();   // (after test_feed: it adds to the fed counter test_feed reads)
+    test_speaker_stream();
     printf(fails ? "haptics: %d FAILED\n" : "haptics: passed\n", fails);
     return fails != 0;
 }

@@ -5,6 +5,7 @@
 //
 // Addresses are runtime VAs (image at 0x400000) of PPSA38500 v01.002.001. Every "(game fact: ...)" below
 // was checked in the game code; NOTES.md lists the function and instructions for each.
+#include <stddef.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -1310,19 +1311,20 @@ void game_foot_mix_restore(void) {
 #define DEV_HPCM     0x3CD50u       // u64 the grain (a 0x800-byte buffer on the audio thread's stack, 0x4557A78)
 #define DEV_HTYPE    0x3CF50u       // u16 6 once created (0x8786001)
 #define DEV_HCH      0x3CF4Cu       // u32 2 once created (0x878600A)
-#define HAP_CAVE     cave_at(6, "fruitymusic.haptics", HAP_TPL_N, HAP_CALL)
+#define HAP_GOT      0xA7EA540ull   // (game fact: sceAudioOut2PortSetAttributes' import slot, NID 8XTArSPyWHk; every port's submit goes through it)
+#define HAP_CAVE     cave_at(6, "fruitymusic.haptics3", HAP_TPL_N, 0)
 static const uint8_t HAP_ORIG[8] = { 0x44, 0x89, 0xF2, 0xE8, 0x68, 0xF8, 0xBD, 0x00 };
 static _Atomic uint64_t g_hap_ring;   // the ring while the hook is in (the haptics thread reads it)
-static uint64_t g_hap_cave;
+static uint64_t g_hap_cave, g_hap_orig;
 static uint64_t hap_data(void) {   // the ring (phoned's data space, its own tag: a ring doesn't fit fruitymusic.data)
     static uint64_t at; static pid_t pid = -1; static double fail_t;
     if (g_pid <= 0) return 0;
     if (pid == g_pid && at) return at;
     if (pid == g_pid && now_s() - fail_t < 10) return 0;
-    int st = 0; uint64_t a = fb_data_alloc("fruitymusic.hapring", HAP_BYTES, &st);
+    int st = 0; uint64_t a = fb_data_alloc("fruitymusic.hapring3", HAP_BYTES, &st);
     if (a && fb_game_pid() && fb_game_pid() != g_pid) { L("haptics: data space: game changed"); return 0; }
     pid = g_pid; at = a;
-    if (a) L("data space: fruitymusic.hapring at %llx (%u bytes)", (unsigned long long)a, HAP_BYTES);
+    if (a) L("data space: fruitymusic.hapring3 at %llx (%u bytes)", (unsigned long long)a, HAP_BYTES);
     else { fail_t = now_s(); L("haptics: data space: %s", fb_code_err(st)); }
     return a;
 }
@@ -1343,54 +1345,57 @@ int game_haptics_dev(hap_dev *d) {   // the game's haptics output as it is now (
     return 0;
 }
 int game_haptics_hook(int on) {   // 0 ok (in / out), -1 not done
-    uint8_t cur[8], jmp[8];
-    if (code_rw(HAP_SITE, cur, 8, 0)) { L("haptics: call site unreadable: %s", on ? "not hooked" : "left as it is"); return -1; }
+    uint64_t got = 0;
+    if (code_rw(HAP_GOT, &got, 8, 0)) { L("haptics: import slot unreadable: %s", on ? "not hooked" : "left as it is"); return -1; }
     if (!on) {
         uint64_t r = g_hap_ring;
-        if (r) { uint32_t z = 0; wr(r, &z, 4); }   // (the ring off first: a grain in flight goes out untouched)
+        if (r) { uint32_t z = 0; wr(r, &z, 4); wr(r + offsetof(hap_hdr, spk_on), &z, 4); }   // (the ring off first: a grain in flight goes out untouched)
         g_hap_ring = 0;
         if (!g_hap_cave) return 0;
-        int32_t rel = (int32_t)(g_hap_cave - (HAP_CALL + 5));
-        memcpy(jmp, HAP_ORIG, 4); memcpy(jmp + 4, &rel, 4);
-        if (!memcmp(cur, jmp, 8)) {
-            if (code_rw(HAP_SITE, (void *)HAP_ORIG, 8, 1) || code_rw(HAP_SITE, cur, 8, 0) || memcmp(cur, HAP_ORIG, 8)) { L("haptics: restore failed"); return -1; }
-            L("haptics: hook out (call %llx back to the game's)", (unsigned long long)HAP_CALL);
-        } else if (memcmp(cur, HAP_ORIG, 8)) L("haptics: the call at %llx isn't ours any more: left alone", (unsigned long long)HAP_CALL);
+        if (got == g_hap_cave) {
+            uint64_t now = 0;
+            if (!g_hap_orig || code_rw(HAP_GOT, &g_hap_orig, 8, 1) || code_rw(HAP_GOT, &now, 8, 0) || now != g_hap_orig) { L("haptics: restore failed"); return -1; }
+            L("haptics: hook out (import slot %llx back to %llx)", (unsigned long long)HAP_GOT, (unsigned long long)g_hap_orig);
+        } else L("haptics: the import slot at %llx isn't ours any more (%llx): left alone", (unsigned long long)HAP_GOT, (unsigned long long)got);
         return 0;
     }
     if (strchr(g_skip, 'h')) { static int said; if (!said++) L("haptics: left out (skip=h)"); return -1; }
-    if (memcmp(cur, HAP_ORIG, 4)) {   // (not mov edx, r14d; call: another game build, or someone else's patch)
-        L("haptics: unexpected bytes at %llx (%02x %02x %02x %02x %02x %02x %02x %02x): not hooked", (unsigned long long)HAP_SITE,
-          cur[0], cur[1], cur[2], cur[3], cur[4], cur[5], cur[6], cur[7]);
-        return -1;
+    uint8_t site[8];   // an older FruityMusic's call-site hook (0.5.0 and before): the game's call back, or we'd add twice
+    if (!code_rw(HAP_SITE, site, 8, 0) && memcmp(site, HAP_ORIG, 8) && !memcmp(site, HAP_ORIG, 4)) {
+        uint8_t now[8];
+        if (code_rw(HAP_SITE, (void *)HAP_ORIG, 8, 1) || code_rw(HAP_SITE, now, 8, 0) || memcmp(now, HAP_ORIG, 8)) { L("haptics: old call hook: restore failed: not hooked"); return -1; }
+        L("haptics: old call hook at %llx: put back to the game's", (unsigned long long)HAP_CALL);
     }
     uint64_t ring = hap_data(), cave = HAP_CAVE;
     if (!ring || !cave) { L("haptics: no %s space: not hooked", ring ? "code" : "data"); return -1; }
-    int64_t rel64 = (int64_t)cave - (int64_t)(HAP_CALL + 5);
-    if (rel64 != (int32_t)rel64) { L("haptics: cave %llx out of call reach: not hooked", (unsigned long long)cave); return -1; }
-    int32_t rel = (int32_t)rel64;
-    memcpy(jmp, HAP_ORIG, 4); memcpy(jmp + 4, &rel, 4);
-    if (memcmp(cur, HAP_ORIG, 8) && memcmp(cur, jmp, 8)) {   // the call goes somewhere else: someone else's hook
-        int32_t r; memcpy(&r, cur + 4, 4);
-        L("haptics: the call at %llx goes to %llx (someone else's): not hooked", (unsigned long long)HAP_CALL, (unsigned long long)(HAP_CALL + 5 + r));
+    uint8_t code[HAP_TPL_N], have[HAP_TPL_N];
+    if (code_rw(cave, have, sizeof have, 0)) { L("haptics: cave block unreadable"); return -1; }
+    uint64_t orig = got;
+    if (got == cave) {   // (our cave from an earlier run: where it goes on to)
+        orig = hap_code_orig(have);
+        if (!orig) { L("haptics: the import slot points at our cave but it isn't the cave: not hooked"); return -1; }
+    } else if (!got || (got >= 0x400000ull && got < 0x20000000ull)) {   // (not resolved, or into the eboot: someone else's)
+        L("haptics: the import slot at %llx holds %llx (not the library's): not hooked", (unsigned long long)HAP_GOT, (unsigned long long)got);
         return -1;
     }
-    uint8_t code[HAP_TPL_N], have[HAP_TPL_N];
-    hap_code(code, ring, HAP_STUB);
-    if (code_rw(cave, have, sizeof have, 0)) { L("haptics: cave block unreadable"); return -1; }
+    hap_code(code, ring, orig, HAP_DEV);
     if (memcmp(have, code, sizeof code)) {
-        if (!blk_free(have, sizeof have)) { L("haptics: cave block holds something else: not hooked"); return -1; }
+        if (got == cave) { L("haptics: cave differs while in use: not hooked"); return -1; }
+        if (!blk_free(have, sizeof have) && !hap_code_orig(have)) { L("haptics: cave block holds something else: not hooked"); return -1; }
         if (code_rw(cave, code, sizeof code, 1) || code_rw(cave, have, sizeof have, 0) || memcmp(have, code, sizeof have)) { L("haptics: cave write failed"); return -1; }
     }
-    uint32_t hdr[3];   // ring off, nothing queued (at the cave's read position: an earlier run's cave may still be reading)
-    if (rd(ring, hdr, sizeof hdr)) { L("haptics: ring unreadable"); return -1; }
-    hdr[0] = 0; hdr[1] = hdr[2];
-    if (wr(ring, hdr, 8)) { L("haptics: ring unwritable"); return -1; }
-    if (memcmp(cur, jmp, 8) && (code_rw(HAP_SITE, jmp, 8, 1) || code_rw(HAP_SITE, cur, 8, 0) || memcmp(cur, jmp, 8))) { L("haptics: call write failed"); return -1; }
-    g_hap_cave = cave; g_hap_ring = ring;
+    hap_hdr h;   // ring off, nothing queued (at the cave's read position: an earlier run's cave may still be reading)
+    if (rd(ring, &h, sizeof h)) { L("haptics: ring unreadable"); return -1; }
+    h.on = 0; h.wpos = h.rpos; h.spk_on = 0; h.pending = 0;
+    if (wr(ring, &h, 8) || wr(ring + offsetof(hap_hdr, spk_on), &h.spk_on, 4) || wr(ring + offsetof(hap_hdr, pending), &h.pending, 4)) { L("haptics: ring unwritable"); return -1; }
+    if (got != cave) {
+        uint64_t now = 0;
+        if (code_rw(HAP_GOT, &cave, 8, 1) || code_rw(HAP_GOT, &now, 8, 0) || now != cave) { L("haptics: import slot write failed"); return -1; }
+    }
+    g_hap_cave = cave; g_hap_orig = orig; g_hap_ring = ring;
     char port[200]; haptics_port_text(port, sizeof port);
-    L("haptics: hook in (call %llx -> cave %llx, %u bytes; ring %llx, %u frames) - %s", (unsigned long long)HAP_CALL, (unsigned long long)cave,
-      HAP_TPL_N, (unsigned long long)ring, HAP_RING_N, port);
+    L("haptics: hook in (import slot %llx -> cave %llx, %u bytes, then %llx; ring %llx, %u frames) - %s", (unsigned long long)HAP_GOT,
+      (unsigned long long)cave, HAP_TPL_N, (unsigned long long)orig, (unsigned long long)ring, HAP_RING_N, port);
     return 0;
 }
 

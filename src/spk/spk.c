@@ -19,6 +19,7 @@
 #include <sys/socket.h>
 #include "../radio/game.h"
 #include "../radio/passthru.h"
+#include "../radio/haptics.h"
 #include "inject.h"
 #include "copy_clock.h"
 #include "copy_fade.h"
@@ -32,6 +33,10 @@ static atomic_int g_padvol = -1;   // the controller's own volume 0..100 (-1: th
 static atomic_int g_foot = 1, g_out = SPK_TV, g_padcar, g_vol = 100, g_quit, g_flush, g_sync, g_carlead;
 void spk_carlead(int ms) { atomic_store(&g_carlead, ms); }
 static atomic_int g_ourlead;
+// your music in the car on the controller: through the game's own pad speaker port, in the same pass as the haptics
+// (haptics_padspk), instead of this service's car copy. 0: the car copy as before.
+static atomic_int g_gamepath = 1;
+void spk_gamepath(int on) { atomic_store(&g_gamepath, on != 0); }
 void spk_ourlead(int ms) { atomic_store(&g_ourlead, ms); }
 static int g_sent_padvol = -1;
 static atomic_int g_fd = -1;
@@ -228,7 +233,10 @@ static void *thread(void *arg) {
         int want = veh ? atomic_load(&g_padcar) > 0 : atomic_load(&g_foot) && (out & SPK_PAD);
         // a game station on foot: our player's pause doesn't apply (it is paused whenever a game station plays); the game's does
         int gstop = ours ? paused : pt_game_paused();
-        int car = !foot && want && ((ours && in_car && !paused) || (!ours && (pt_game_car() || (!veh && pt_radio_on() && !gstop))));
+        // your music in the car through the game (haptics_padspk): not this service's car copy then
+        int gp = atomic_load(&g_gamepath) && veh && want && ours && in_car && !paused && !foot;
+        haptics_padspk(gp);
+        int car = !foot && want && ((ours && in_car && !paused && !gp) || (!ours && (pt_game_car() || (!veh && pt_radio_on() && !gstop))));
         {   // between two clips the game station has no stream for 0.1..0.3 s: stay in the car mode (no flush) through it
             static double seen; struct timespec t1; clock_gettime(CLOCK_MONOTONIC, &t1);
             double tn = t1.tv_sec + t1.tv_nsec / 1e9;
@@ -293,6 +301,10 @@ static void *thread(void *arg) {
                       why == 0 ? "ok" : why == 1 ? "no category" : why == 2 ? "no dB" : why == 3 ? "bad Media gain" : "no Media patch", db, med, duck);
                 }
             }
+        }
+        {   // the controller's level for the game path: its own volume (or the TV's) and the game's duck, as the service's
+            int pv = atomic_load(&g_padvol);
+            haptics_padspk_gain((pv < 0 ? atomic_load(&g_vol) : pv) / 100.0f * duck);
         }
         if (!route) {
             pt_divert(0);

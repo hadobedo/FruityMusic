@@ -35,7 +35,7 @@
 
 // HD Haptics (radio.txt haptics=, haptics_strength=): off (the default) or on with a strength. No rumble fallback: the
 // old SET_CONTROL_SHAKE path (rumble.c) is never started; only its detector runs, inside the waveform (hwave.c)
-static int g_haptics = 0, g_hap_str = 60, g_hap_lead[2] = { 150, 250 }, g_hap_sync = 0;
+static int g_haptics = 0, g_hap_str = 60, g_hap_lead[2] = { 150, 250 }, g_hap_sync = 0, g_hap_feel = 20;
 static int g_hap_veh = 0;   // haptics_vehicle=1: only from vehicles' radios, fading with distance (haptics.h)
 #include "fbstation.h"
 #include "spk/proto.h"
@@ -83,6 +83,7 @@ static int g_shuffle = 1, g_volume = 35, g_mode_car = 1, g_track_notify, g_stati
 static char g_srcs[64] = "jellyfin,plex,local";   // radio.txt sources=: the enabled sources, in library order
 static int g_pocket;   // the phone shows the game station the car plays (pocket radio)
 static int g_foot = 1, g_foot_out = SPK_TV, g_pad_car, g_foot_vol = 60, g_sync_ms, g_car_lead = -30, g_our_lead = 0;   // the speaker service (spk/)
+static int g_pad_game = 1;   // pad_game: your music in the car on the controller through the game's pad speaker port, with the haptics (spk_gamepath)
 static int g_headphone_muffle;
 static int g_car = 1;   // Settings "In a vehicle": Off (0) pauses the music and turns the vehicle's radio off when you get in
 static int g_live;      // live=1: live radio, what plays is worked out from the clock (below: "live radio")
@@ -181,11 +182,13 @@ static void load_settings(void) {
         else if (!strncmp(l, "pad_car=", 8)) { g_pad_car = atoi(l + 8); if (g_pad_car < 0 || g_pad_car > 2) g_pad_car = 1; }
         else if (!strncmp(l, "pocket=", 7)) { g_pocket = atoi(l + 7) != 0; has_pocket = 1; }
         else if (!strncmp(l, "car_lead_ms=", 12)) g_car_lead = atoi(l + 12);
+        else if (!strncmp(l, "pad_game=", 9)) g_pad_game = atoi(l + 9) != 0;
         else if (!strncmp(l, "our_lead_ms=", 12)) g_our_lead = atoi(l + 12);
         else if (!strncmp(l, "haptics=", 8)) g_haptics = atoi(l + 8) != 0;   // (the old rumble= keys: ignored)
         else if (!strncmp(l, "haptics_strength=", 17)) { g_hap_str = atoi(l + 17); g_hap_str = g_hap_str < 1 ? 1 : g_hap_str > 100 ? 100 : g_hap_str; }
         else if (!strncmp(l, "haptics_lead_ms=", 16)) sscanf(l + 16, "%d,%d", &g_hap_lead[0], &g_hap_lead[1]);
         else if (!strncmp(l, "haptics_sync_ms=", 16)) g_hap_sync = atoi(l + 16);
+        else if (!strncmp(l, "haptics_feel_ms=", 16)) g_hap_feel = atoi(l + 16);
         else if (!strncmp(l, "haptics_vehicle=", 16)) g_hap_veh = atoi(l + 16) != 0;
         else if (!strncmp(l, "auto_level=", 11)) pt_autolevel(atoi(l + 11) != 0);
         else if (!strncmp(l, "our_gain_db=", 12)) { g_our_gain_db = atof(l + 12); if (g_our_gain_db > 0) g_our_gain_db = 0; if (g_our_gain_db < -30) g_our_gain_db = -30; }
@@ -232,7 +235,7 @@ static void split_tick(int v) {   // every 50 ms (v: in a vehicle): the level of
     }
     if (g_media != *cur) { *cur = g_media; save_level(v); L("volume: the %s level is now %d (Media changed in the game)", v ? "vehicle" : "on-foot", g_media); }
 }
-static void apply_spk(void) { haptics_tv_delay(-g_sync_ms); spk_padvol(pad_volume()); spk_set(g_foot, g_foot_out, g_pad_car, spk_volume(), g_sync_ms); spk_carlead(g_car_lead); spk_ourlead(g_our_lead); }
+static void apply_spk(void) { spk_gamepath(g_pad_game); haptics_tv_delay(-g_sync_ms); spk_padvol(pad_volume()); spk_set(g_foot, g_foot_out, g_pad_car, spk_volume(), g_sync_ms); spk_carlead(g_car_lead); spk_ourlead(g_our_lead); }
 
 // ---------------- the library ----------------
 // A track: its source and the source's key, plus what the lists and the wheel show. One allocation per track (strs).
@@ -1517,6 +1520,12 @@ static int poll_cmd(void) {
             if (!strncmp(x, "lead", 4)) { sscanf(x + 4, "%d %d", &g_hap_lead[0], &g_hap_lead[1]); haptics_lead(g_hap_lead[0], g_hap_lead[1]);
                                           snprintf(v, sizeof v, "%d,%d", g_hap_lead[0], g_hap_lead[1]); save_setting("haptics_lead_ms", v); }
             else if (!strncmp(x, "sync", 4)) { g_hap_sync = atoi(x + 4); haptics_sync(g_hap_sync); snprintf(v, sizeof v, "%d", g_hap_sync); save_setting("haptics_sync_ms", v); }
+            else if (!strncmp(x, "feel", 4)) { g_hap_feel = atoi(x + 4); haptics_feel(g_hap_feel); g_hap_feel = haptics_feel_ms();   // "haptics feel <ms>": the haptics that far ahead of the sound
+                                          snprintf(v, sizeof v, "%d", g_hap_feel); save_setting("haptics_feel_ms", v); snprintf(a, sizeof a, "feel %d ms", g_hap_feel); }
+            else if (!strncmp(x, "padspk", 6)) {   // "haptics padspk on|off": your music in the car on the controller through the game (on) or the speaker service
+                const char *y = x + 6; while (*y == ' ') y++;
+                if (*y) { g_pad_game = !strncmp(y, "on", 2); spk_gamepath(g_pad_game); save_setting("pad_game", g_pad_game ? "1" : "0"); }
+                snprintf(a, sizeof a, "padspk %s", g_pad_game ? "on (through the game)" : "off (the speaker service)"); }
             else if (!strncmp(x, "port", 4)) { if (g_game_ok) haptics_port_text(a, sizeof a); else snprintf(a, sizeof a, "no game"); }
             else if (!strncmp(x, "rec", 3)) haptics_rec(atoi(x + 3), "/data/fruitymusic", a, sizeof a);   // "haptics rec <s>": a recording for videos
             else if (!strncmp(x, "vehicle", 7)) {
@@ -1539,9 +1548,9 @@ static int poll_cmd(void) {
         }
         else if (!strncmp(c, "inet ", 5)) m = inet_cmd(c + 5, a, sizeof a, &r);   // internet radio (PROTOCOL.md)
         else if (!strncmp(c, "spk", 3))   // the speaker settings (phone app's Settings page)
-            m = snprintf(a, sizeof a, "foot %d out %s padcar %d vol %d sync %d svc %d carlead %d pocket %d mode %d radio %d veh %d media %d split %d mf %d mc %d overall %d pad %d psvc %d muffle %d car %d live %d bass %d hveh %d", g_foot,
+            m = snprintf(a, sizeof a, "foot %d out %s padcar %d vol %d sync %d svc %d carlead %d pocket %d mode %d radio %d veh %d media %d split %d mf %d mc %d overall %d pad %d psvc %d muffle %d car %d live %d bass %d hveh %d feel %d", g_foot,
                          out_name(g_foot_out), g_pad_car, g_foot_vol, g_sync_ms, spk_connected(), g_car_lead, g_pocket, spk_mode(),
-                         g_game_ok ? pt_radio_on() : -1, g_game_ok ? pt_in_vehicle() : 0, g_media, g_split, g_lvl_foot, g_lvl_car, g_overall, g_pad_pct / 10, spk_version() >= 7, g_headphone_muffle, g_car, g_live, g_haptics ? g_hap_str : 0, g_hap_veh);
+                         g_game_ok ? pt_radio_on() : -1, g_game_ok ? pt_in_vehicle() : 0, g_media, g_split, g_lvl_foot, g_lvl_car, g_overall, g_pad_pct / 10, spk_version() >= 7, g_headphone_muffle, g_car, g_live, g_haptics ? g_hap_str : 0, g_hap_veh, haptics_feel_ms());
         if (m >= 0) {
             if (m > (int)sizeof a - 1) m = (int)sizeof a - 1;
             sendto(g_ctl, a, (size_t)m, 0, (struct sockaddr *)&from, fl);
@@ -2239,7 +2248,7 @@ int main(void) {
     L("output: the game's radio, pid %d", (int)game_pid());
     apply_spk();
     if (spk_start(L)) L("speaker: thread could not start");
-    haptics_set(g_haptics, g_hap_str); haptics_lead(g_hap_lead[0], g_hap_lead[1]); haptics_sync(g_hap_sync); haptics_vehicle(g_hap_veh);
+    haptics_set(g_haptics, g_hap_str); haptics_lead(g_hap_lead[0], g_hap_lead[1]); haptics_sync(g_hap_sync); haptics_feel(g_hap_feel); haptics_vehicle(g_hap_veh);
     if (haptics_start(L)) L("haptics: thread could not start");
     else L("haptics: %s, strength %d%%%s", g_haptics ? "HD Haptics on" : "off", g_hap_str, g_hap_veh ? ", vehicle only" : "");
 

@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.5.1
+
+- Fixed HD Haptics feeling a bit late, mostly on internet radio
+- Music should now better line up with the haptics
+- New Haptics timing setting, if the haptics still feel early or late to you
+- Simpler Settings
+- Now Playing starts on Play/Pause, and you can get to Settings with the D-pad again
+- Built on [FruitBasket 0.3.5](https://github.com/hadobedo/FruitBasket/releases/tag/v0.3.5)
+
 ## 0.5.0
 
 - **Internet radio!** Library > Internet radio plays real stations from [Radio Browser](https://www.radio-browser.info/) on FruityMusic's spot on the wheel. Browse Popular, Genres and Countries, search with the keyboard and keep favourites, which Previous and Next step through. The station's song and logo show on the wheel and in Now Playing ([#1](https://github.com/hadobedo/FruityMusic/pull/1), thanks rigid94)

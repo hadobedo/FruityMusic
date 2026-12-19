@@ -65,7 +65,8 @@ static void split(const char *s, char *artist, char *title, size_t n) {   // "Ar
 
 // the speaker settings (Settings page): the radio's "spk" reply "foot <0|1> out <tv|pad|both> padcar <0|1> vol <n> sync <ms> svc <0|1>"
 static int g_media = -1;   // the game's Media level (0..10: the Volume pill), -1 unknown (the on-foot volume then)
-static int g_bass = -1, g_hveh = -1;   // HD Haptics' strength (0 off) and its vehicle only (0 / 1); -1 unknown (an older radio)
+static int g_bass = -1, g_hveh = -1, g_feel = -1;   // HD Haptics' strength (0 off), its vehicle only (0 / 1) and how many ms it comes
+                                                     // ahead of the music; -1 unknown (an older radio)
 static int g_muffle, g_car = 1;   // g_car: Settings "In a vehicle" not Off   // the game's headphones muffle the world (Settings)
 static int g_split, g_mf = -1, g_mc = -1, g_veh;   // separate on-foot / vehicle levels (Settings): on, each
                                                                     // (0..10, -1 not yet); in a vehicle
@@ -74,10 +75,10 @@ static char g_status[160] = " ", g_station[64], g_footout[32] = " ";   // texts 
 static int g_idle;   // the radio holds our track (another station, radio off, the pause menu)
 static int g_page; static char g_out[8] = "tv";
 static void speaker_poll(void) {
-    g_bass = -1; g_hveh = -1;
+    g_bass = -1; g_hveh = -1; g_feel = -1;
     char r[256], out[8] = "", tx[96]; int foot, padcar, vol, sync, svc = 0, lead = 0, pocket = 0, mode = 0, radio = -1, veh = 0, media = -1, split = 0, mf = -1, mc = -1, overall = -1, padv = -1, psvc = 0, muffle = 0, car = 1;
-    if (radio_cmd("spk", r, sizeof r) || sscanf(r, "foot %d out %7s padcar %d vol %d sync %d svc %d carlead %d pocket %d mode %d radio %d veh %d media %d split %d mf %d mc %d overall %d pad %d psvc %d muffle %d car %d live %*d bass %d hveh %d",
-                                                &foot, out, &padcar, &vol, &sync, &svc, &lead, &pocket, &mode, &radio, &veh, &media, &split, &mf, &mc, &overall, &padv, &psvc, &muffle, &car, &g_bass, &g_hveh) < 5) {
+    if (radio_cmd("spk", r, sizeof r) || sscanf(r, "foot %d out %7s padcar %d vol %d sync %d svc %d carlead %d pocket %d mode %d radio %d veh %d media %d split %d mf %d mc %d overall %d pad %d psvc %d muffle %d car %d live %*d bass %d hveh %d feel %d",
+                                                &foot, out, &padcar, &vol, &sync, &svc, &lead, &pocket, &mode, &radio, &veh, &media, &split, &mf, &mc, &overall, &padv, &psvc, &muffle, &car, &g_bass, &g_hveh, &g_feel) < 5) {
         snprintf(g_footout, sizeof g_footout, "Radio not running"); snprintf(g_status, sizeof g_status, " "); return;
     }
     g_foot = foot; g_padcar = padcar; g_pocket = pocket; g_vol = vol; g_mode = mode; g_radio = radio; g_media = media; g_split = split; g_mf = mf; g_mc = mc; g_veh = veh; g_muffle = muffle; g_car = car;
@@ -161,7 +162,9 @@ static void page_texts(void) {   // the slots shared between pages (layout.py: w
     else if (g_page == P_SETTINGS) {
         if (g_bass > 0) snprintf(v, sizeof v, "%d%%", g_bass);
         phone_text(4, g_bass < 0 ? "—" : g_bass ? v : "Off");
-        phone_text(5, g_footout); src_summary(v, sizeof v); phone_text(2, v); phone_text(7, "On a game station: a new one when each song ends"); }
+        if (g_feel >= 0) snprintf(v, sizeof v, "%d ms", g_feel);
+        phone_text(6, g_feel < 0 ? "—" : v);
+        phone_text(5, g_footout); src_summary(v, sizeof v); phone_text(2, v); phone_text(7, "A new game station after each song"); }
 }
 static int g_tri = 1;   // Triangle opens us (the switch on page 0)
 static int g_widget = 1;   // the home screen widget (the card) shown; off while <dir>/widget-off exists
@@ -525,6 +528,13 @@ void app_event(int ev) {
         int next = left ? (g_bass ? (g_bass - 1) / 20 * 20 : 100) : (g_bass / 20 + 1) * 20;
         if (next > 100 || !next) radio_cmd("haptics off", st, sizeof st);   // HD Haptics: Off, then 20 % .. 100 %
         else { snprintf(c, sizeof c, "haptics %d", next); radio_cmd(c, st, sizeof st); }
+        speaker_poll(); page_texts(); break; }
+    case EV_FF_FEEL: {      // Settings: Haptics timing, how early the haptics come before the music: 0 .. 80 ms in tens
+        if (g_feel < 0) break;   // (an older radio)
+        int next = g_feel / 10 * 10 + (left ? -10 : 10);
+        if (!left && next > 80) next = 0;           // (Cross past the end: back to 0)
+        if (next < 0) next = 0;
+        snprintf(c, sizeof c, "haptics feel %d", next); radio_cmd(c, st, sizeof st); phone_log("haptics timing %d ms early", next);
         speaker_poll(); page_texts(); break; }
     case EV_FF_HAPVEH:      // Settings: HD Haptics only from vehicles' radios
         if (g_hveh < 0) break;   // (an older radio would read "vehicle" as a strength)

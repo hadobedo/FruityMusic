@@ -16,7 +16,7 @@ Values (app.c):
          the right column (a track's length, >, "Playing"); "~n~" between lines, the range line under the rows
   Now Playing: TEXT(2) where it plays, TEXT(4) the volume (split: on foot / in a vehicle, where you are), TEXT(6) the station the radio is on; Library: TEXT(2) what the sources have; an artist / album: TEXT(4)
          its title; an album: TEXT(6) its name, TEXT(7) artist · tracks;
-  Settings: TEXT(2) the sources, TEXT(5) on foot's output"""
+  Settings: TEXT(2) the sources, TEXT(4) HD Haptics' strength, TEXT(5) on foot's output, TEXT(6) Haptics timing"""
 import os, sys
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)   # local author.py when the SDK checker loads this layout
@@ -103,13 +103,15 @@ def tab_bar():
     return [panel('PAN_TabBar', [rect('RECT_TabBg', color=CELL, lp=FILL()), rect('RECT_TabTop', color=HAIR, lp=LP(h=3)), tabs], LP(h=TAB_H, va='VALIGN_BOTTOM'))]
 
 # ---- the nav bar: the title; About on the left of the tabs and Settings on the right, Back on the left of the pages under them ----
-def nav_btn(name, text_, beh, left=True, chevron=False):
+def nav_key(name, text_, beh, chevron=False):
     n = app.current_page; size = pt(17)
     k = [rect('RECT_Hilite', color=HILITE, radius=24, lp=FILL(), binding=focus_binding())]
     if chevron: k.append(image('IMG_Back', app.picture(glyph('back'), 128, fit=True), LP(pt(12), pt(18), ha='HALIGN_LEFT', va='VALIGN_CENTER', m=(pt(5), 0, 0, 0)), color=ACCENT))
     k.append(label('TXT_' + name, text_, 'WIDGET_SUBHEADER_TEXT', LP(ha='HALIGN_LEFT' if chevron else 'HALIGN_CENTER', va='VALIGN_CENTER', m=(pt(21) if chevron else 0, 0, 0, 0)), color=ACCENT, size=size))
     w = int(text_w(text_, size)) + (pt(27) if chevron else pt(16))
-    btn = panel('BTN_%s_%d' % (name, n), k, LP(w, 80), beh)
+    return panel('BTN_%s_%d' % (name, n), k, LP(w, 80), beh)
+def nav_btn(name, text_, beh, left=True, chevron=False):
+    btn = nav_key(name, text_, beh, chevron)
     return stack('STACK_Bar', [btn], LP(ha='HALIGN_LEFT' if left else 'HALIGN_RIGHT', va='VALIGN_CENTER', m=(pt(6), 0, 0, 0) if left else (0, 0, pt(6), 0)), horizontal=True, padding=0, behaviors=[row_nav()])
 def nav_items():
     n = app.current_page
@@ -121,7 +123,11 @@ def nav_items():
     if n in PARENTS or n == ui.ABOUT:
         up = PARENTS.get(n, UP)
         out.append(nav_btn('Back', BACK_TEXT.get(n, 'Back'), [focusable(), selectable(UP if up == UP else goto(up))], chevron=True))
-    else: out += [nav_btn('About', 'About', page_link(ui.ABOUT, n)), nav_btn('Settings', 'Settings', page_link(SETTINGS, n), left=False)]
+    else:   # About on the left, Settings on the right: one row, so Left / Right go between them
+        a, b = nav_key('About', 'About', page_link(ui.ABOUT, n)), nav_key('Settings', 'Settings', page_link(SETTINGS, n))
+        gw = W - 2 * pt(6) - sum(int(text_w(t, pt(17))) + pt(16) for t in ('About', 'Settings'))   # (nav_key's widths)
+        out.append(stack('STACK_Bar', [a, panel('PAN_BarGap', [], LP(gw, 80)), b], LP(ha='HALIGN_LEFT', va='VALIGN_CENTER', m=(pt(6), 0, 0, 0)),
+                         horizontal=True, padding=0, behaviors=[row_nav()]))
     return out
 
 def hair(name, lp=None): return rect(name, color=HAIR, lp=lp or LP(h=3))
@@ -181,8 +187,8 @@ app = App(name='FruityMusic', slug='fruityfish', glyph='NOTIFICATION_HEADPHONES'
           title=' ', header_style='WIDGET_HEADER_TEXT', header_color=INK, header_bg=CELL, background=lambda n: BG if n == NOW else BG,
           header_items=nav_items, footer_items=tab_bar, footer_height=TAB_H, tab_hotkey=len(TABS),
           about=ABOUT, credits=CREDITS, credits_color=GRAY, no_credits=(NOW,),
-          parents=PARENTS, version='0.5.0',
-          changes='Internet radio, and fixed the car radio crash. Update the radio too',
+          parents=PARENTS, version='0.5.1', focus_first=('BTN_FF_PLAYPAUSE',),   # (Now Playing starts on Play / Pause)
+          changes='Haptics line up with the music, a Haptics timing setting, simpler Settings. Update the radio too',
           requires=[('FruityMusic radio', 'github.com/hadobedo/FruityMusic')],
           depends=['fruityfish_radio'],   # the radio payload (repo/fruitymusic.json: ../FruityMusic). Slugs kept from 0.1: installs update in place
           description="The music player Rockstar should've made... Radio control, on foot, DualSense, Jellyfin, Plex")   # (stores keep 95 characters)
@@ -385,7 +391,7 @@ def split_cell():
 def hapveh_cell():
     """HD Haptics, vehicle only (INT(6) bit 3; off by default): only from vehicles' radios, fading as you walk away."""
     sw = switch('SwHapVeh', lambda: bind_alpha(INT(6), {v: 100 for v in range(16) if v & 8}, default=0), on_color=ACCENT, lp=LP(96, 56, ha='HALIGN_RIGHT', va='VALIGN_CENTER', m=(0, 0, X, 0)))
-    return cell('CELL_HapVeh', 'Haptics only from vehicles', behaviors=[focusable(), selectable(event('FF_HAPVEH')), adjustable('FF_HAPVEH')], extra=[sw])
+    return cell('CELL_HapVeh', 'Only from vehicles', sep=False, behaviors=[focusable(), selectable(event('FF_HAPVEH')), adjustable('FF_HAPVEH')], extra=[sw])
 def muffle_cell():
     """The game's headphones muffle the world while its radio plays on foot (INT(6) bit 2; off by default)."""
     sw = switch('SwMuffle', lambda: bind_alpha(INT(6), {v: 100 for v in range(16) if v & 4}, default=0), on_color=ACCENT, lp=LP(96, 56, ha='HALIGN_RIGHT', va='VALIGN_CENTER', m=(0, 0, X, 0)))
@@ -404,27 +410,24 @@ def car_row():
     return cstep('CarOut', 'FF_PADCAR', 'In a vehicle', vw=OUT_VW, size=OUT_SIZE, minus='‹', plus='›', extra=labels)
 @app.page(SETTINGS)
 def settings():
-    volume = [cstep('Bass', 'FF_BASS', 'HD Haptics', binding=bind_text(TEXT(4))), hair('RECT_BassSep'), hapveh_cell(), split_cell()]
+    haptics = [cstep('Bass', 'FF_BASS', 'HD Haptics', binding=bind_text(TEXT(4))), hair('RECT_BassSep'),
+               cstep('Feel', 'FF_FEEL', 'Timing', binding=bind_text(TEXT(6))), hair('RECT_FeelSep'), hapveh_cell()]
     plays = [cstep('FootOut', 'FF_FOOTOUT', 'On foot', binding=bind_text(TEXT(5)), vw=OUT_VW, size=OUT_SIZE, minus='‹', plus='›'),
-             hair('RECT_Sep'), car_row(), hair('RECT_Sep'), muffle_cell()]
+             hair('RECT_Sep'), car_row(), hair('RECT_Sep'), split_cell(), muffle_cell()]
     app_rows = [switch_cell('Triangle', 'Triangle opens FruityMusic', 'FF_TRIANGLE', TRI_ON),
                 switch_cell('Widget', 'Home screen widget', 'FF_WIDGET', WIDGET_ON),
                 hop_cell(),
                 switch_cell('Dark', 'Dark mode', 'FF_DARK', None, sep=False, static=DARK_ON)]
-    about = [cell('CELL_Sources', 'Music sources', chevron=True, sep=False, behaviors=[focusable(), selectable(goto(SOURCES))], sub_binding=bind_text(TEXT(2)))]
-    return stack('STACK_Settings', [header('Where the music plays'), group('Plays', plays), header('Volume'), group('Volume', volume),
-                                    footnote('With On foot Off, your music keeps playing from the car you got out of, like a game station. Now Playing\'s Volume is the level of where you are, on foot or in a vehicle. HD Haptics works with your music and game stations. With Haptics only from vehicles, you should feel it only from a car\'s radio, fading as you walk away. TV and controller volume and delay are in FruitBasket > Settings.'),
-                                    header('App'), group('App', app_rows),
-                                    header('FruityMusic'), group('About', about)], LP(), padding=0)
+    sources = [cell('CELL_Sources', 'Music sources', chevron=True, sep=False, behaviors=[focusable(), selectable(goto(SOURCES))], sub_binding=bind_text(TEXT(2)))]
+    return stack('STACK_Settings', [header('Playback'), group('Plays', plays), header('Haptics'), group('Haptics', haptics),
+                                    header('Library'), group('SetSrc', sources), header('App'), group('App', app_rows)], LP(), padding=0)
 
 # ---- Sources: a row each (Cross: on / off), then sign-in in the PS5 browser ----
 @app.page(SOURCES)
 def sources():
     sign = group('Sign', [cell('CELL_Sign', 'Sign in & manage', chevron=True, sep=False, behaviors=[focusable(), selectable(event('FF_REFRESH'))])])
-    return stack('STACK_Sources', [header('Cross turns a source on or off')] + list_rows(False, 3)[:2] + [header(' '), sign,
-                                   footnote('Sign in opens the PS5 browser: a Jellyfin server, a Plex account (plex.tv/link) or a Plex '
-                                            'server\'s address. Local files: MP3, FLAC, WAV or Ogg in /data/fruitymusic/music or a music '
-                                            'folder on a USB drive. PS button to come back.')], LP(), padding=0)
+    return stack('STACK_Sources', [header('Sources')] + list_rows(False, 3)[:2] + [header(' '), sign,
+                                   footnote('Local files go in /data/fruitymusic/music or a music folder on a USB drive.')], LP(), padding=0)
 
 if __name__ == '__main__':
     app.main()

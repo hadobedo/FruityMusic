@@ -249,7 +249,7 @@ static int16_t g_hq[HQF * 2];
 static struct { int path; long at, n; double t; } g_hqr[HQR];
 static atomic_long g_hq_w, g_hq_r, g_hqr_w, g_hqr_r;   // frames / records, monotonic
 static void hq_put(int path, const int16_t *pcm, long n, double t) {
-    if (n <= 0 || n > HQF || !haptics_on()) return;
+    if (n <= 0 || n > HQF || (!haptics_on() && !haptics_padspk_on())) return;   // (the haptics, or the controller speaker through the game)
     long w = atomic_load(&g_hq_w), rw = atomic_load(&g_hqr_w);
     if (w + n - atomic_load(&g_hq_r) > HQF || rw - atomic_load(&g_hqr_r) >= HQR) return;
     for (long i = 0; i < n; i++) { long k = (w + i) % HQF; g_hq[2 * k] = pcm[2 * i]; g_hq[2 * k + 1] = pcm[2 * i + 1]; }
