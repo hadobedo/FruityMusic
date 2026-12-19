@@ -108,6 +108,7 @@ command is accepted over UDP only.
 | `live.txt` | live radio: the clock shift (ms), then the song it last started: when its slot began (ms since 2026-01-01 UTC, not shifted) and its key. At start and when the library or shuffle changes, the clock is moved so that song keeps its slot |
 | `radio.log` | log, truncated at start. Jellyfin credentials are omitted |
 | `nowplaying.txt` | the current `artist - title`, cut to 30 bytes |
+| `internet.txt` | internet radio: `fav` and `last` lines, tab-separated: uuid, name, address, country, codec, kbit/s, HLS 0/1, logo address |
 | `cmd.txt` | command file fallback (see above) |
 | sources page | `http://127.0.0.1:9114/` (loopback only): a card per source. `GET /src` = the `src` reply; `POST /toggle` (`id=`, `on=`); `POST /login` (Jellyfin `url=`, `user=`, `pass=`); `POST /plex/login` (`url=`, `token=`); `POST /plex/pin\|poll\|forget` = the `srcctl plex` replies; `POST /rescan`; `GET /status` = `wait` or the last sign-in's result. Opened in the PS5 browser by the phone app |
 
@@ -128,6 +129,36 @@ Set `headphone_muffle=1` in `radio.txt` to keep the game's muffling while your m
 
 FruitBasket installs the ELF itself as `/data/fruitbasket/apps/fruityfish_radio/app.elf` (slug `fruityfish_radio`, kept from 0.1 so installs update in place, started once
 per game process). FruityMusic does not write to that folder.
+
+## Internet radio (`inet`)
+
+Stations from the [Radio Browser](https://www.radio-browser.info/) directory (free, no key) play on FruityMusic's own
+station in place of the library. They never enter the library, Up Next, shuffle or live radio. Next / Previous step
+through the favourites (with none, the station plays on). Picking a song, an album or an Up Next entry ends the
+station; so does `inet stop`, and the music goes on where its order was. A station that drops plays silence and
+reconnects (1, 2, 5, 10, 30 s apart); it never starts a song of the library in its place. Not heard for 30 s (paused,
+another station), it is opened again when heard, to join it live.
+
+All replied to:
+
+| Command | Reply |
+|---|---|
+| `inet find <what>` | `ok` / `err`. Looks it up in the background: `fav`, `pop`, `genres`, `countries` (by stations, the United States first), `tag <genre>`, `cc <country code>`, `name <text>`. `genres` and `countries` fill list 0, the rest list 1 |
+| `inet list <0\|1> <off> <n>` | `<ready\|loading\|error> <total>\t<heading or the reason>`, then up to 12 rows `<line 1>\t<line 2>\t<flags>` (`*` a favourite, `=` playing, `>` opens a list). Ask again while `loading` |
+| `inet pick <0\|1> <i>` | `play` (list 1: that station plays), `list` (list 0: its stations are looked up into list 1), `err` |
+| `inet fav <i>` | `on` / `off`: list 1's row in or out of the favourites |
+| `inet favnow` | the same for the station playing |
+| `inet last` | `play`: the last station played; `err none` |
+| `inet stop` | `ok`: back to the music |
+| `inet state` | `<on 0\|1> <favourite 0\|1> <off\|connecting\|playing\|again\|failed>\t<station>\t<its song>\t<why it failed>\t<the last station>` |
+
+While a station plays, `np` gives `-1 -1` for the times and `<station> - <its song>` (no song: `Internet radio -
+<station>`; while it connects or after it failed, the station after `Connecting ·` / `Reconnecting ·` / `Station not
+answering ·`). Its logo goes on the wheel and the phone like an album's cover (PNG and JPEG).
+
+Formats: MP3, AAC / HE-AAC, Ogg Vorbis / Opus, FLAC, and HLS (MPEG-TS or plain AAC pieces; not encrypted or fMP4),
+through `.m3u` / `.pls` playlists and up to 5 redirects. HTTPS checks certificates (Mozilla's roots). Song titles come
+from ICY metadata (Latin-1 is turned into UTF-8; titles without a letter are dropped) and from HLS / ID3 tags.
 
 ## Cover art on the FruityMusic card
 

@@ -311,7 +311,9 @@ struct tgt { uint64_t key[3], d, pl, hdr, ring; uint32_t lw, lr, size; int16_t s
              uint8_t owned, ours, adopt;  // owned: owned_by our station (10 Hz); ours: our station's (stn or owned);
                                           // adopt: just taken to feed: fill it from its play position (handover.h)
              double t_adv;                // when its play position last moved (s)
-             uint64_t t_look; };          // when the writer last read its header (ns)
+             uint64_t t_look;             // when the writer last read its header (ns)
+             uint32_t hdr_fail;           // header reads that failed since the last one that worked (unmapped: being rebuilt)
+             uint8_t moved; };            // its play position has moved since it was found (it plays)
 #define NB 16            // streams followed by request: the radio's 8 slots, then up to 8 more of the tuned station's tracks
 #define NDJ 24           // then up to 8 more players on those requests (a DJ over the music: a mono player of its own)
 #define RT 24            // then the stream we fed whose request was let go, while it plays out what it has (handover.h)
@@ -320,6 +322,12 @@ static struct tgt T[NT];
 static int primary = -1;                  // the stream fed with our music (-1: none)
 static uint64_t station;                  // our station (0: tuned to another one)
 static struct handover g_hv;
+// Lost track of a stream of ours (not looked at for longer than its ring holds, or its decoder reset: on the console the
+// game was making the stream again, its header unreadable or moved): until this time, a stream found since is not written until its play position moves. Writing
+// into one the game was still setting up crashed GTA VI in its decoder (rip 0xB8ACE9, hadobedo/FruitBasket#15).
+static uint64_t g_lost_until;
+#define LOST_HOLD_NS 5000000000ull
+#define DEC_JOBS 0x7960u   // decoder +0x7960: its decode jobs (NOTES.md, 0xB8ACB9): a ring past them is logged (where it is: unverified)
 static double now_s(void) { return now_ns() / 1e9; }
 // (the stream we fed: none until the follower picks one, so one found again on the same request is taken as new and
 // filled from its play position, from where our music stopped, handover.h, not left with what the game put in it)
@@ -351,14 +359,26 @@ static int valid(struct tgt *g) {   // (two reads: player +0x60..+0x6F, decoder 
     memcpy(&dd, p, 8); memcpy(&ps, p + 8, 2); memcpy(&sz, d, 4); memcpy(&hh, d + 0x2c, 8);
     return ps == g->sidx && dd == g->d && hh == g->hdr && sz == g->size;
 }
+// the writer's own reads and writes (headers, rings): through the game's page tables (game_phys_rw), the normal copy if
+// a page isn't mapped
+static uint64_t g_phys_ok, g_phys_fb;
+static void phys_said(int ok, uint64_t a) {
+    static int s_ok, s_fb;
+    if (ok && !s_ok) { s_ok = 1; plog("passthru: the writer reaches the game through its page tables (first at %lx)", (unsigned long)a); }
+    if (!ok && !s_fb) { s_fb = 1; plog("passthru: %lx not mapped in the page tables: the normal copy there", (unsigned long)a); }
+}
+static int frd(uint64_t a, void *v, size_t n) { if (!game_phys_rw(a, v, n, 0)) { if (!g_phys_ok++) phys_said(1, a); return 0; } if (!g_phys_fb++) phys_said(0, a); return rd(a, v, n); }
+static int fwr(uint64_t a, const void *v, size_t n) {
+    if (!game_phys_rw(a, (void *)v, n, 1)) { if (!g_phys_ok++) phys_said(1, a); return 0; }
+    if (!g_phys_fb++) phys_said(0, a); return kernel_proc_copyin(g_pid, v, (intptr_t)a, n);
+}
 static int ring_read(const struct tgt *g, uint32_t at, uint8_t *data, uint32_t n) {
     uint32_t a = n < g->size - at ? n : g->size - at;
-    return rd(g->ring + at, data, a) || (n > a && rd(g->ring, data + a, n - a));
+    return frd(g->ring + at, data, a) || (n > a && frd(g->ring, data + a, n - a));
 }
 static int ring_write(const struct tgt *g, uint32_t at, const uint8_t *data, uint32_t n) {
     uint32_t a = n < g->size - at ? n : g->size - at;
-    return kernel_proc_copyin(g_pid, data, (intptr_t)(g->ring + at), a) ||
-           (n > a && kernel_proc_copyin(g_pid, data + a, (intptr_t)g->ring, n - a));
+    return fwr(g->ring + at, data, a) || (n > a && fwr(g->ring, data + a, n - a));
 }
 static int stream_start(int i) {
     struct tgt *g = &T[i];
@@ -463,8 +483,10 @@ static void resolve(int i) {   // (under g_tl; g_pairs / g_xown read before)
         g->stn = rq(own + 0x78);
         g->ours = station && g->stn == station;   // (the track's station link is there at once; owned_by comes later)
         if (stream_start(i)) continue;
-        if (g_log) plog("passthru: %s %d resolved %.0f ms after it appeared (last wait: %d), %s, play %u write %u ahead %u",
-                         i < 8 ? "slot" : "station track", i, (now_ns() - pend_t[i]) / 1e6, pend_why[i], ch == 2 ? "stereo" : "mono", g->lr, g->lw, rdw(h + 8));
+        if (g_log) plog("passthru: %s %d resolved %.0f ms after it appeared (last wait: %d), %s, play %u write %u ahead %u (ring %lx = +0x%lx, %u B, header +0x%lx%s)%s",
+                         i < 8 ? "slot" : "station track", i, (now_ns() - pend_t[i]) / 1e6, pend_why[i], ch == 2 ? "stereo" : "mono", g->lr, g->lw, rdw(h + 8),
+                         (unsigned long)r, (unsigned long)(r - d), size, (unsigned long)(h - d), r - d + size > DEC_JOBS ? " - PAST ITS DECODE JOBS (+0x7960)" : "",
+                         now_ns() < g_lost_until ? ": not written until it plays (track lost just now)" : "");
         return;
     }
 }
@@ -926,7 +948,8 @@ static void wpass(uint64_t ts0, uint64_t ts1) {
         struct tgt *g = &T[i];
         if (!g->ring) continue;
         uint32_t pos[2];
-        if (rd(g->hdr, pos, sizeof pos)) continue;
+        if (frd(g->hdr, pos, sizeof pos)) { g->hdr_fail++; continue; }
+        uint32_t hfail = g->hdr_fail; g->hdr_fail = 0;
         uint64_t t_hdr = now_ns();
         double t_pos = t_hdr / 1e9;
         uint64_t gap = g->t_look ? t_hdr - g->t_look : 0;
@@ -938,7 +961,9 @@ static void wpass(uint64_t ts0, uint64_t ts1) {
                 double ahead = (g->wt > g->rt ? g->wt - g->rt : 0) / (frame * 48.0), ms = gap / 1e6 - ahead;
                 late_lost(&g_late, ms);
                 plog("passthru: stream %d (slot %d) of ours not looked at for %.1f ms, more than its ring holds: ~%.0f ms of the game's audio played; "
-                     "it is found again", i, g->sidx, gap / 1e6, ms > 0 ? ms : 0);
+                     "it is found again; one found in the next 5 s is not written until it plays (%u header reads failed meanwhile)",
+                     i, g->sidx, gap / 1e6, ms > 0 ? ms : 0, hfail);
+                g_lost_until = now_ns() + LOST_HOLD_NS;
             }
             drop_stream(i);
             if (i < NB) pend_key[i] = 0;
@@ -958,18 +983,23 @@ static void wpass(uint64_t ts0, uint64_t ts1) {
                 late_never(&g_late, (uint32_t)(played - g->wt - n), frame);
                 plog("passthru: stream %d (slot %d) of ours lost: its play position is %.1f ms past what we saw commit (%.1f ms since the last look)",
                      i, g->sidx, (played - g->wt - n) / (frame * 48.0), gap / 1e6);
+                g_lost_until = now_ns() + LOST_HOLD_NS;
             }
             drop_stream(i);
             continue;
         }
         play_clock_seen(&g->clk, t_pos, (double)played / frame);
-        if (passed) g->t_adv = t_pos;
+        if (passed) { g->t_adv = t_pos; g->moved = 1; }
         if (hv_seen(&g_hv, i, played, t_pos) && g_hv.prev.idx != -1)
             plog("passthru: handover slot %d -> %d plays: gap %.0f ms (from the old one's last frame), fed from frame %ld%s",
                  g_hv.prev.sidx, g->sidx, hv_gap(&g_hv) * 1000, g_hv.origin, g_hv.refilled ? " (filled again)" : "");
         if (i == RT && t_pos - g->t_adv > 0.3) {   // the stream let go has played out
             plog("passthru: slot %d (let go) done%s", g->sidx, i == primary ? ", nothing of ours after it" : "");
             drop_stream(i);
+            continue;
+        }
+        if (!g->moved && t_hdr < g_lost_until) {   // (found since we lost track: the game may still be setting it up)
+            play[i] = r; g->wt += n; g->lw = w;
             continue;
         }
         int hide = mute;
@@ -1032,7 +1062,7 @@ static void wpass(uint64_t ts0, uint64_t ts1) {
             // Silence even the queued portion on first discovery, when enabling Controller only,
             // or when a decoder falls off the hook's list. Never zero bytes the mixer already consumed.
             uint32_t pr, read = r;
-            if (!rd(g->hdr, &pr, sizeof pr) && pr < g->size && !(pr % frame)) {
+            if (!frd(g->hdr, &pr, sizeof pr) && pr < g->size && !(pr % frame)) {
                 uint32_t advance = (pr + g->size - r) % g->size;
                 played += advance < queued ? advance : queued;
                 read = advance < queued ? pr : w;
@@ -1119,6 +1149,7 @@ static void *writer(void *arg) {
         prev = t;
         pthread_mutex_lock(&g_tl);
         uint64_t t1 = now_ns();
+        if (t1 - t > 100000000ull) plog("passthru: writer waited %.0f ms for the stream table (the follower held it %.0f ms at most)", (t1 - t) / 1e6, g_tl_hold_max / 1e6);
         if (gap > g_wt.gap_max) g_wt.gap_max = gap;
         if (gap > 12000000ull) g_wt.slow++;
         wpass(t, t1);
@@ -1133,7 +1164,9 @@ static void *writer(void *arg) {
 // choose; the pool slice, the haptics waveform, the log lines
 enum { F_RADIO, F_TRACKS, F_REQ, F_SPEECH, F_LINKS, F_CHOOSE, F_FREQ, F_FSPEECH, F_FCHOOSE, F_POOL, F_HAP, F_LOG, F_N };
 static struct { uint64_t mx[F_N], sm[F_N], n[F_N]; } g_ft;
-static void ft_add(int k, uint64_t t0) { uint64_t d = now_ns() - t0; if (d > g_ft.mx[k]) g_ft.mx[k] = d; g_ft.sm[k] += d; g_ft.n[k]++; }
+extern const char *volatile kwrap_step;
+static const char *const FT_NAME[F_N] = { "radio", "tracks", "requests", "speech", "links", "choose", "fast requests", "fast speech", "fast choose", "pool", "haptics", "log" };
+static void ft_add(int k, uint64_t t0) { kwrap_step = FT_NAME[k]; uint64_t d = now_ns() - t0; if (d > g_ft.mx[k]) g_ft.mx[k] = d; g_ft.sm[k] += d; g_ft.n[k]++; }
 
 // 10 Hz: each followed request's station (+0x78) and whether our station owns it, read before taking g_tl
 static void refresh_links(void) {
@@ -1335,6 +1368,7 @@ static void heartbeat(uint64_t fl_max, uint32_t fl_slow) {
     kwrap_stats(kl, sizeof kl, "radio writer", kl_t ? (kt - kl_t) / 1e9 : 30);
     kl_t = kt;
     plog("passthru: kernel lock: %s", kl);
+    plog("passthru: writer access through the page tables: %lu, the normal copy (not mapped): %lu", (unsigned long)g_phys_ok, (unsigned long)g_phys_fb);
 }
 
 #ifdef PT_TEST
@@ -1376,6 +1410,7 @@ static void *follow(void *arg) {
         uint64_t t1 = now_ns();
         hq_drain();
         ft_add(F_HAP, t1);
+        { int kwrap_long(char *out, int n); static char kl[200]; if (kwrap_long(kl, sizeof kl)) plog("passthru: %s", kl); }
         TP(TP_FOLLOW_LOG);
         uint64_t t2 = now_ns();
         lq_drain();
