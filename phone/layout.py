@@ -2,8 +2,8 @@
 """FruityMusic: the radio's remote (a FruitBasket app: FruitBasket/docs/apps.md), after the iOS 7 Music app (as
 FruitBasket after Cydia): an icon tab bar, a nav bar with the page's title, grouped tables. Dark, or light (the variant).
 Pages (FruitBasket 0.2.0: 13 of them; page n is index n, app.c P_*): tabs 0 Now Playing, 1 Library, 2 Up Next, 3 Radio;
-4 Settings (top right), 5 Sources; from the Library 6 Artists, 8 Albums, 9 Songs; 10 an artist (its albums: app.c opens it
-with phone_page), 11 an album (its tracks), 12 the same from an artist (so Back goes there); 7 About.
+4 Settings (top right), 5 Sources; 7 About (top left); from the Library 6 Artists, 8 Albums, 9 Songs; 10 an artist (its albums: app.c opens it
+with phone_page), 11 an album (its tracks), 12 the same from an artist (so Back goes there).
 Values (app.c):
   INT(4): the transport glyph: bit 0 a game station, bit 1 playing (0/1 Play, 2 Pause, 3 Stop); INT(5): the shuffle button (now_playing);
   INT(6): bit 0 station shuffle on, bit 1 separate on-foot / vehicle volume, bit 2 headphones muffle, bit 3 HD Haptics
@@ -102,7 +102,7 @@ def tab_bar():
     tabs = stack('STACK_Tabs', items, LP(ha='HALIGN_CENTER'), horizontal=True, padding=0, behaviors=[row_nav(restore=True)])
     return [panel('PAN_TabBar', [rect('RECT_TabBg', color=CELL, lp=FILL()), rect('RECT_TabTop', color=HAIR, lp=LP(h=3)), tabs], LP(h=TAB_H, va='VALIGN_BOTTOM'))]
 
-# ---- the nav bar: the title; Settings on the right of the tabs, Back on the left of the pages under them ----
+# ---- the nav bar: the title; About on the left of the tabs and Settings on the right, Back on the left of the pages under them ----
 def nav_btn(name, text_, beh, left=True, chevron=False):
     n = app.current_page; size = pt(17)
     k = [rect('RECT_Hilite', color=HILITE, radius=24, lp=FILL(), binding=focus_binding())]
@@ -121,7 +121,7 @@ def nav_items():
     if n in PARENTS or n == ui.ABOUT:
         up = PARENTS.get(n, UP)
         out.append(nav_btn('Back', BACK_TEXT.get(n, 'Back'), [focusable(), selectable(UP if up == UP else goto(up))], chevron=True))
-    else: out.append(nav_btn('Settings', 'Settings', page_link(SETTINGS, n), left=False))
+    else: out += [nav_btn('About', 'About', page_link(ui.ABOUT, n)), nav_btn('Settings', 'Settings', page_link(SETTINGS, n), left=False)]
     return out
 
 def hair(name, lp=None): return rect(name, color=HAIR, lp=lp or LP(h=3))
@@ -181,8 +181,8 @@ app = App(name='FruityMusic', slug='fruityfish', glyph='NOTIFICATION_HEADPHONES'
           title=' ', header_style='WIDGET_HEADER_TEXT', header_color=INK, header_bg=CELL, background=lambda n: BG if n == NOW else BG,
           header_items=nav_items, footer_items=tab_bar, footer_height=TAB_H, tab_hotkey=len(TABS),
           about=ABOUT, credits=CREDITS, credits_color=GRAY, no_credits=(NOW,),
-          parents=PARENTS, version='0.4.1',
-          changes='Fixed a crash when loading a save. Update the radio too, then restart the game',
+          parents=PARENTS, version='0.5.0',
+          changes='Internet radio, and fixed the car radio crash. Update the radio too',
           requires=[('FruityMusic radio', 'github.com/hadobedo/FruityMusic')],
           depends=['fruityfish_radio'],   # the radio payload (repo/fruitymusic.json: ../FruityMusic). Slugs kept from 0.1: installs update in place
           description="The music player Rockstar should've made... Radio control, on foot, DualSense, Jellyfin, Plex")   # (stores keep 95 characters)
@@ -367,7 +367,7 @@ def inet_stations():
     """Cross plays a station, + adds it to the favourites (or takes it out)."""
     return stack('STACK_Stations', list_rows(True), LP(m=(0, 8, 0, 0)), padding=0)
 
-# ---- Settings: where it plays, the app's switches, about ----
+# ---- Settings: where it plays, the app's switches, the music sources ----
 def switch_cell(name, text_, ev, on, sep=True, static=None):
     """A cell with an on / off switch: on = the STATE values it's on for (static: always on / off in this build)."""
     sw = switch('Sw', (lambda: bind_alpha(STATE, {v: 100 for v in on}, default=0)) if static is None else (lambda: bind_alpha(STATE, {}, default=100 if static else 0)),
@@ -411,8 +411,7 @@ def settings():
                 switch_cell('Widget', 'Home screen widget', 'FF_WIDGET', WIDGET_ON),
                 hop_cell(),
                 switch_cell('Dark', 'Dark mode', 'FF_DARK', None, sep=False, static=DARK_ON)]
-    about = [cell('CELL_Sources', 'Music sources', chevron=True, behaviors=[focusable(), selectable(goto(SOURCES))], sub_binding=bind_text(TEXT(2))),
-             cell('CELL_About', 'About FruityMusic', value='v' + app.version, chevron=True, sep=False, behaviors=[focusable(), selectable(goto(ui.ABOUT))])]
+    about = [cell('CELL_Sources', 'Music sources', chevron=True, sep=False, behaviors=[focusable(), selectable(goto(SOURCES))], sub_binding=bind_text(TEXT(2)))]
     return stack('STACK_Settings', [header('Where the music plays'), group('Plays', plays), header('Volume'), group('Volume', volume),
                                     footnote('With On foot Off, your music keeps playing from the car you got out of, like a game station. Now Playing\'s Volume is the level of where you are, on foot or in a vehicle. HD Haptics works with your music and game stations. With Haptics only from vehicles, you should feel it only from a car\'s radio, fading as you walk away. TV and controller volume and delay are in FruitBasket > Settings.'),
                                     header('App'), group('App', app_rows),

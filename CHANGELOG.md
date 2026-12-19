@@ -1,14 +1,12 @@
 # Changelog
 
-## Unreleased
+## 0.5.0
 
-- **Internet radio.** Library > Internet radio plays real stations from the [Radio Browser](https://www.radio-browser.info/) directory on FruityMusic's own spot on the wheel: Popular, Genres, Countries and Search (the PS5 keyboard), with favourites. Previous and Next step through your favourites; picking a song, an album or Up Next goes back to your music. The station's song and logo show on the wheel and in Now Playing
-- A station that drops reconnects by itself and plays silence meanwhile, never one of your songs
-- Plays MP3, AAC / HE-AAC, Ogg Vorbis and Opus, FLAC and HLS streams over HTTP or HTTPS (certificates checked)
-- **Fixed the game crashing when you turn the car radio to FruityMusic's station** (or get in a car playing it, [FruitBasket#15](https://github.com/hadobedo/FruitBasket/issues/15)). Each chunk of music went into the game in one copy, and the SDK's copy can stall and then write past the end of what it is given: past the car stream's buffer, into the game's decoder. Every copy into the game is now split into pieces that stay inside one page, as FruitBasket's host already does, and the music goes into the game's buffers through its page tables
-- **Fixed choppy music in cars.** In a car the game checks between pushes took about 80 ms, and the next check came after only 11 ms of music, so the radio ran short. The time between checks now counts from the end of a check
-- Internet radio buffers more: 3 s before it starts and up to 20 s ahead, so a slow or bursty station rides through
-- A song or station with no cover of its own, but emoji in its name, shows those emoji as its cover. The game's fonts have no emoji, so they are taken out of the text (with a FruitBasket that has `sdk/emoji`; without one, the plain radio picture as before)
+- **Internet radio!** Library > Internet radio plays real stations from [Radio Browser](https://www.radio-browser.info/) on FruityMusic's spot on the wheel. Browse Popular, Genres and Countries, search with the keyboard and keep favourites, which Previous and Next step through. The station's song and logo show on the wheel and in Now Playing ([#1](https://github.com/hadobedo/FruityMusic/pull/1), thanks rigid94)
+- **Fixed the game crashing when you turn a car's radio to FruityMusic's station**, or get in a car that's playing it ([FruitBasket#15](https://github.com/hadobedo/FruitBasket/issues/15), thanks rigid94)
+- Fixed choppy music in cars (thanks rigid94)
+- About is now at the top left, with everyone who helped make FruityMusic
+- Built on [FruitBasket 0.3.4](https://github.com/hadobedo/FruitBasket/releases/tag/v0.3.4)
 
 ## 0.4.1
 
