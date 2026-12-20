@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.5.3
+
+- **Song and station names with emoji no longer show boxes!** On the phone and the car radio. A song or station with no cover art gets its emoji as the cover instead. Update FruityMusic radio to 0.4.3 as well
+- Built on [FruitBasket 0.3.7](https://github.com/hadobedo/FruitBasket/releases/tag/v0.3.7)
+
 ## 0.5.2
 
 - **Haptics timing, haptics sync and the controller speaker's delay now change right away, mid-song**

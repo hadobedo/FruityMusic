@@ -1,9 +1,9 @@
 {
   "slug": "fruityfish_radio",
   "name": "FruityMusic radio",
-  "version": "0.4.2",
+  "version": "0.4.3",
   "description": "Radio on foot and on the DualSense, plus Jellyfin, Plex and local music",
-  "changes": "Haptics timing, haptics sync and the controller delay now change right away, and Haptics timing no longer works backwards",
+  "changes": "Song and station names with emoji no longer show boxes on the radio, and a song or station with no cover gets its emoji as the cover",
   "kind": "payload",
   "start": "game",
   "stop": "clean",
