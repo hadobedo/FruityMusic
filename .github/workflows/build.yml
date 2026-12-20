@@ -25,7 +25,7 @@ jobs:
           submodules: recursive
           token: ${{ secrets.FRUITBASKET_TOKEN || github.token }}
       - name: Tools
-        run: sudo apt-get update -q && sudo apt-get install -yq clang lld llvm nasm ffmpeg python3-numpy python3-pil
+        run: sudo apt-get update -q && sudo apt-get install -yq clang lld llvm nasm ffmpeg python3-numpy python3-pil fonts-noto-color-emoji unicode-data   # (the last two: emoji covers, FruitBasket sdk/emoji.mk)
       - name: PS5 payload SDK
         run: |
           curl -sSfL -o "$RUNNER_TEMP/sdk.zip" "https://github.com/ps5-payload-dev/sdk/releases/download/$PS5_SDK_VERSION/ps5-payload-sdk.zip"
@@ -63,6 +63,7 @@ jobs:
             in_release { print }
           ' CHANGELOG.md > "$notes"
           grep -q '[^[:space:]]' "$notes"
+          if gh release view "$GITHUB_REF_NAME" > /dev/null 2>&1; then echo "$GITHUB_REF_NAME is already released (made by hand): left as it is"; exit 0; fi
           gh release create "$GITHUB_REF_NAME" out/* --title "FruityMusic $GITHUB_REF_NAME" --notes-file "$notes"
       - name: Store
         if: startsWith(github.ref, 'refs/tags/v') && env.STORE_TOKEN != ''
