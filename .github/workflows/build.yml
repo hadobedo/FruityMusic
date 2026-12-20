@@ -1,8 +1,8 @@
 # Builds the installer (phone app + radio) from source. On a v* tag it publishes only that installer,
 # which FruitBasket repos mirror.
 # While FruitBasket (the submodule) is private, set the FRUITBASKET_TOKEN secret to a token that can read it.
-# A release then asks FruitBasket-repo to pick it up (STORE_TOKEN: a token that can run its workflows); without the
-# secret the store still adds it within the hour.
+# A release then asks FruitBasket-repo to pick it up (the store job: STORE_TOKEN in the "store" environment, which only v*
+# tags reach: a token that can only run FruitBasket-repo's workflows); without it the store still adds it within the hour.
 name: build
 on:
   push:
@@ -17,8 +17,6 @@ env:
 jobs:
   build:
     runs-on: ubuntu-24.04
-    env:
-      STORE_TOKEN: ${{ secrets.STORE_TOKEN }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -65,8 +63,16 @@ jobs:
           grep -q '[^[:space:]]' "$notes"
           if gh release view "$GITHUB_REF_NAME" > /dev/null 2>&1; then echo "$GITHUB_REF_NAME is already released (made by hand): left as it is"; exit 0; fi
           gh release create "$GITHUB_REF_NAME" out/* --title "FruityMusic $GITHUB_REF_NAME" --notes-file "$notes"
-      - name: Store
-        if: startsWith(github.ref, 'refs/tags/v') && env.STORE_TOKEN != ''
+  store:
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    environment: store
+    permissions: {}
+    steps:
+      - name: Ask the store to pick up the release
         env:
           GH_TOKEN: ${{ secrets.STORE_TOKEN }}
-        run: gh api repos/hadobedo/FruitBasket-repo/dispatches -f event_type=release
+        run: |
+          [ -n "$GH_TOKEN" ] || { echo "no STORE_TOKEN: the store adds it on its own"; exit 0; }
+          gh workflow run update.yml -R hadobedo/FruitBasket-repo
