@@ -21,6 +21,7 @@
 #include "../radio/passthru.h"
 #include "../radio/haptics.h"
 #include "inject.h"
+#include "shellui_turn.h"
 #include "copy_clock.h"
 #include "copy_fade.h"
 #include "proto.h"
@@ -155,10 +156,8 @@ static int try_connect(void) {
 // Injection only from spk_prepare (FruityFish's start, before it touches the game): ShellUI is paused for a few
 // seconds while the service is loaded, and a failure there would take the game down. Mid-session: connect only.
 static int g_may_inject;
-static int ensure(void) {
-    if (g_fd >= 0) return 0;
-    if (!try_connect()) return 0;
-    if (!g_may_inject || g_tried >= 1) return -1;
+#define TURN_WAIT_MS 10000
+static int load_service(void) {   // with the turn (shellui_turn.h)
     g_tried++;
     pid_t pid = inj_find("SceShellUI");
     if (pid < 0) { L("spk: SceShellUI not found"); return -1; }
@@ -167,6 +166,25 @@ static int ensure(void) {
     for (int i = 0; i < 30; i++) { usleep(100000); if (!try_connect()) return 0; }
     L("spk: the service did not come up");
     return -1;
+}
+static int ensure(void) {
+    if (g_fd >= 0) return 0;
+    if (!try_connect()) return 0;
+    if (!g_may_inject || g_tried >= 1) return -1;
+    // One load into ShellUI at a time: FruitBasket's audiod starts the same service (shellui_turn.h). An older audiod
+    // doesn't take turns, but shows as attached. Not for long: phoned doesn't start the radio for a new game while this
+    // copy still runs.
+    int turn, waited = 0;
+    while ((turn = shellui_turn_take()) < 0 || inj_traced("SceShellUI")) {
+        shellui_turn_leave(turn);
+        if (!waited++) L("spk: another program is in SceShellUI: waiting for it");
+        if (waited > TURN_WAIT_MS / 100 || inj_find("eboot.bin") > 0) { L("spk: SceShellUI is left alone this time"); return -1; }
+        usleep(100000);
+    }
+    if (waited && !try_connect()) { shellui_turn_leave(turn); return 0; }   // (theirs is up)
+    int r = load_service();
+    shellui_turn_leave(turn);
+    return r;
 }
 
 static int g_gz;
@@ -458,12 +476,15 @@ void spk_stop(void) {
 }
 // The game gone (after spk_stop): an older service is replaced now, so the next game gets this one. FruitBasket starts
 // the radio with a game, when spk_prepare may not upgrade; this is the moment with no game running.
+#define CLOSED_WAIT_MS 3000
 void spk_upgrade(void (*log)(const char *fmt, ...)) {
     L = log;
     int i = 0;
     while (inj_find("eboot.bin") > 0 && i++ < 40) usleep(250000);   // the exiting game stays listed a moment
     if (i > 40) { L("spk: a game is still listed: the service is left as it is"); return; }
     if (g_svc >= SPK_VERSION) return;
+    // ShellUI is busy with the closing game: it gets a moment first. A new game started meanwhile: not now
+    for (i = 0; i < CLOSED_WAIT_MS / 100; i++) { usleep(100000); if (inj_find("eboot.bin") > 0) { L("spk: a new game started: the service is left as it is"); return; } }
     drop(); g_tried = 0; g_may_inject = 1; g_may_upgrade = 1;
     int r = ensure();
     g_may_inject = 0; g_may_upgrade = 0;

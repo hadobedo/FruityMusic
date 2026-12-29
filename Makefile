@@ -53,7 +53,7 @@ all: $(OUT)
 HOST_CC ?= cc
 # (set before check: its prerequisites are read as the Makefile is)
 NASM := $(shell command -v nasm 2>/dev/null)
-check: build/inet_test build/station_test build/handover_test build/radio_audio_test build/copy_sync_test build/speaker_test build/rumble_test build/haptics_test build/player_test build/parked_test build/passthru_stall_test $(if $(NASM),build/hapcave.bin) $(if $(FB_EMOJI_SRC),build/emoji_cover_test)
+check: build/inet_test build/station_test build/handover_test build/radio_audio_test build/copy_sync_test build/speaker_test build/shellui_turn_test build/rumble_test build/haptics_test build/player_test build/parked_test build/passthru_stall_test $(if $(NASM),build/hapcave.bin) $(if $(FB_EMOJI_SRC),build/emoji_cover_test)
 	./build/inet_test
 	./build/station_test
 	./build/player_test
@@ -61,6 +61,7 @@ check: build/inet_test build/station_test build/handover_test build/radio_audio_
 	./build/haptics_test $(if $(NASM),build/hapcave.bin)
 	./build/rumble_test
 	./build/speaker_test
+	./build/shellui_turn_test
 	./build/radio_audio_test
 	./build/copy_sync_test
 	./build/handover_test
@@ -131,6 +132,11 @@ clean:
 build/speaker_test: tests/speaker.c src/spk/mix.h src/spk/proto.h
 	mkdir -p build
 	$(HOST_CC) -std=c11 -O2 -Wall -Wextra -Werror -o $@ $<
+
+# the speaker service's start taking turns with FruitBasket's audiod (the parts of spk.c it doesn't reach stay unlinked)
+build/shellui_turn_test: tests/shellui_turn.c src/spk/spk.c $(wildcard src/spk/*.h)
+	mkdir -p build
+	$(HOST_CC) -std=gnu11 -O1 -Wall -Wextra -Wno-unused-parameter -Wno-misleading-indentation -Werror -Wl,--unresolved-symbols=ignore-all -o $@ $< -lm -pthread
 
 # HD Haptics: the cave's bytes run on this PC (x86-64 with AVX, like the PS5) against a fake grain; the writer against
 # a fake ring. With nasm installed the template is also checked against its source (src/radio/hapcave.s).
