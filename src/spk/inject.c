@@ -197,7 +197,7 @@ static int start_thread(pid_t pid, intptr_t entry, intptr_t args) {
     return 0;
 }
 
-pid_t inj_find(const char *comm) {
+static pid_t find(const char *comm, long *flags) {
     int mib[4] = { CTL_KERN, KERN_PROC, KERN_PROC_PROC, 0 };
     size_t sz = 0;
     if (sysctl(mib, 4, NULL, &sz, NULL, 0)) return -1;
@@ -209,11 +209,16 @@ pid_t inj_find(const char *comm) {
             struct kinfo_proc *k = (struct kinfo_proc *)p;
             if (k->ki_structsize <= 0) break;
             p += k->ki_structsize;
-            if (k->ki_pid > 0 && !strcmp(k->ki_comm, comm)) { found = k->ki_pid; break; }
+            if (k->ki_pid > 0 && !strcmp(k->ki_comm, comm)) { found = k->ki_pid; if (flags) *flags = k->ki_flag; break; }
         }
     free(buf);
     return found;
 }
+pid_t inj_find(const char *comm) { return find(comm, NULL); }
+#ifndef P_TRACED
+#define P_TRACED 0x800                 // (sys/proc.h)
+#endif
+int inj_traced(const char *comm) { long f = 0; return find(comm, &f) > 0 && (f & P_TRACED); }
 
 void kwrap_lock(void);
 void kwrap_unlock(void);

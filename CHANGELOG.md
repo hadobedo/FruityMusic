@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- **Fixed the PS5's home screen freezing when you close GTA!** FruityMusic and FruitBasket could both load their sound into the home screen at the same moment; now they take turns. Update FruitBasket and FruityMusic radio as well
+- Built on [FruitBasket 0.3.10](https://github.com/hadobedo/FruitBasket/releases/tag/v0.3.10)
+
 ## 0.5.3
 
 - **Song and station names with emoji no longer show boxes!** On the phone and the car radio. A song or station with no cover art gets its emoji as the cover instead. Update FruityMusic radio to 0.4.3 as well
